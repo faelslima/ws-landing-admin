@@ -74,9 +74,10 @@ class ChatServiceImplTest {
         var prompt = ArgumentCaptor.forClass(String.class);
         verify(ia).gerar(prompt.capture(), any());
         assertThat(prompt.getValue().replace('\u00a0', ' '))
-                .contains("P1 — Starter", "R$ 1.200,00 por ano", "R$ 100,00 por mês")
-                .contains("P2 — Growth", "INDISPONÍVEL")
-                .contains("Preço sob consulta")
+                .contains("[código P1] Starter (nível STARTER)", "R$ 1.200,00 por ano", "R$ 100,00 por mês")
+                .contains("[código P2] Growth (nível GROWTH)", "INDISPONÍVEL")
+                .contains("Preço sob consulta, somente com a equipe. Até 50 usuários")
+                .doesNotContain("ilimitados")
                 .endsWith("inglês.");
     }
 

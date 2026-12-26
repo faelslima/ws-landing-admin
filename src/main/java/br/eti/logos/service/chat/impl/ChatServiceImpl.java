@@ -30,6 +30,9 @@ public class ChatServiceImpl implements ChatService {
 
     private static final BigDecimal MESES_NO_ANO = BigDecimal.valueOf(12);
 
+    /** Mesmo corte usado pela landing para exibir "usuários ilimitados". */
+    private static final int LIMITE_ILIMITADO = 999_999;
+
     private final ChatLimiteService limiteService;
     private final ChatIaClient iaClient;
     private final PlanoService planoService;
@@ -127,25 +130,32 @@ public class ChatServiceImpl implements ChatService {
 
     private String descreverPlano(String codigo, PlanoResponseDto plano) {
         var enterprise = plano.getTier() == PlanoTierEnum.ENTERPRISE;
-        var texto = new StringBuilder("- ").append(codigo).append(" — ").append(plano.getNome());
+        var texto = new StringBuilder("- ").append("[código ").append(codigo).append("] ").append(plano.getNome())
+                .append(" (nível ").append(plano.getTier()).append(")");
         if (plano.getDescricao() != null) {
             texto.append(": ").append(plano.getDescricao());
         }
         if (enterprise) {
-            texto.append(". Preço sob consulta, somente com a equipe. Usuários ilimitados");
+            texto.append(". Preço sob consulta, somente com a equipe");
         } else {
             var moeda = NumberFormat.getCurrencyInstance(Locale.of("pt", "BR"));
             texto.append(". ").append(moeda.format(plano.getValorAnual())).append(" por ano (equivale a ")
                     .append(moeda.format(plano.getValorAnual().divide(MESES_NO_ANO, 2, RoundingMode.HALF_UP)))
-                    .append(" por mês). Até ").append(plano.getLimiteUsuarios()).append(" usuários");
+                    .append(" por mês)");
             if (!isAssinavel(plano)) {
                 texto.append(". INDISPONÍVEL para assinatura no momento");
             }
         }
+        texto.append(descreverLimite(plano.getLimiteUsuarios()));
         if (plano.getRecursos() != null && !plano.getRecursos().isEmpty()) {
             texto.append(". Inclui: ").append(String.join("; ", plano.getRecursos()));
         }
         return texto.append(".\n").toString();
+    }
+
+    private String descreverLimite(Integer limite) {
+        if (limite == null) return "";
+        return limite >= LIMITE_ILIMITADO ? ". Usuários ilimitados" : ". Até " + limite + " usuários";
     }
 
     private String nomeIdioma(String lang) {
