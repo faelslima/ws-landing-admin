@@ -1,6 +1,7 @@
 package br.eti.logos.core.config;
 
 import br.eti.logos.core.exception.ChatIndisponivelException;
+import br.eti.logos.core.exception.CupomInvalidoException;
 import br.eti.logos.core.exception.LimiteChatExcedidoException;
 import br.eti.logos.service.audit.LogErroService;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -53,6 +54,18 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                 "status", 409,
                 "error", "Conflict",
+                "message", e.getMessage(),
+                "timestamp", OffsetDateTime.now().toString()
+        ));
+    }
+
+    @ExceptionHandler(CupomInvalidoException.class)
+    public ResponseEntity<Map<String, Object>> handleCupom(CupomInvalidoException e) {
+        var status = e.getErro().getStatus();
+        return ResponseEntity.status(status).body(Map.of(
+                "status", status.value(),
+                "error", status.getReasonPhrase(),
+                "codigo", e.getErro().name(),
                 "message", e.getMessage(),
                 "timestamp", OffsetDateTime.now().toString()
         ));

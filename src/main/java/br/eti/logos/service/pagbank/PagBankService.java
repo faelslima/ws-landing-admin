@@ -9,6 +9,15 @@ public interface PagBankService {
 
     PagBankPlanDto consultarPlano(String planId);
 
+    // Coupons
+    PagBankCouponDto criarCupom(PagBankCouponDto coupon);
+
+    PagBankCouponDto.Lista listarCupons(String referenceId, int pagina, int limite);
+
+    void ativarCupom(String couponId);
+
+    void inativarCupom(String couponId);
+
     // Subscriptions (métodos antigos - mantidos para compatibilidade)
     PagBankSubscriptionDto criarAssinatura(PagBankSubscriptionDto subscriptionDto);
 

@@ -30,6 +30,7 @@ Os módulos incluídos variam por plano; confira a lista de planos antes de afir
 - Ativação: após a confirmação do pagamento pelo PagBank, a conta é criada automaticamente e um e-mail com os dados de acesso chega em poucos minutos.
 - Não recebeu o e-mail de acesso: verificar a caixa de spam e o e-mail informado; se não encontrar, FALAR_COM_EQUIPE.
 - Pagamento: cartão de crédito, cobrança anual. Os dados do cartão são criptografados no navegador pelo SDK oficial do PagBank, e nossos servidores nunca veem o número do cartão.
+- Cupom de desconto: quem tem um código pode aplicá-lo na página de assinatura, na etapa dos dados do cartão. Você não conhece códigos nem promoções vigentes e não consegue validar cupons; nunca sugira nem confirme um código.
 - Pagamento recusado: conferir os dados ou tentar outro cartão. Quando há problema na cobrança, enviamos um e-mail com um link para tentar novamente. Se persistir, FALAR_COM_EQUIPE.
 - Cancelamento: a assinatura é anual e a renovação pode ser cancelada a qualquer momento, sem multa. Para solicitar ou saber como fazer, FALAR_COM_EQUIPE.
 - Troca de plano: o upgrade pode ser feito a qualquer momento, com a diferença calculada proporcionalmente ao período restante.
