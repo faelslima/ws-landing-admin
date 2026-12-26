@@ -1,5 +1,7 @@
 package br.eti.logos.core.config;
 
+import br.eti.logos.core.exception.ChatIndisponivelException;
+import br.eti.logos.core.exception.LimiteChatExcedidoException;
 import br.eti.logos.service.audit.LogErroService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -52,6 +54,28 @@ public class GlobalExceptionHandler {
                 "status", 409,
                 "error", "Conflict",
                 "message", e.getMessage(),
+                "timestamp", OffsetDateTime.now().toString()
+        ));
+    }
+
+    @ExceptionHandler(LimiteChatExcedidoException.class)
+    public ResponseEntity<Map<String, Object>> handleLimiteChat(LimiteChatExcedidoException e) {
+        log.warn("Chat limitado: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).body(Map.of(
+                "status", 429,
+                "error", "Too Many Requests",
+                "message", "Muitas mensagens em pouco tempo. Aguarde alguns minutos.",
+                "timestamp", OffsetDateTime.now().toString()
+        ));
+    }
+
+    @ExceptionHandler(ChatIndisponivelException.class)
+    public ResponseEntity<Map<String, Object>> handleChatIndisponivel(ChatIndisponivelException e) {
+        log.error("Chat indisponível: {}", e.getMessage(), e.getCause());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(Map.of(
+                "status", 503,
+                "error", "Service Unavailable",
+                "message", "Assistente temporariamente indisponível.",
                 "timestamp", OffsetDateTime.now().toString()
         ));
     }
