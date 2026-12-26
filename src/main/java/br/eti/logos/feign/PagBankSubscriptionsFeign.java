@@ -25,6 +25,30 @@ public interface PagBankSubscriptionsFeign {
     ResponseEntity<List<PagBankPlanDto>> listarPlanos(
             @RequestHeader("Authorization") String token);
 
+    // Coupons
+    @PostMapping("/coupons")
+    PagBankCouponDto criarCupom(
+            @RequestHeader("Authorization") String token,
+            @RequestBody PagBankCouponDto coupon);
+
+    /** Apesar do nome, "offset" é o número da página (0, 1, 2...) neste recurso. */
+    @GetMapping("/coupons")
+    PagBankCouponDto.Lista listarCupons(
+            @RequestHeader("Authorization") String token,
+            @RequestParam(name = "reference_id", required = false) String referenceId,
+            @RequestParam("offset") int pagina,
+            @RequestParam("limit") int limite);
+
+    @PutMapping("/coupons/{couponId}/activate")
+    void ativarCupom(
+            @RequestHeader("Authorization") String token,
+            @PathVariable("couponId") String couponId);
+
+    @PutMapping("/coupons/{couponId}/inactivate")
+    void inativarCupom(
+            @RequestHeader("Authorization") String token,
+            @PathVariable("couponId") String couponId);
+
     // Subscriptions (métodos antigos - usados pelo PagBankServiceImpl)
     @PostMapping("/subscriptions")
     ResponseEntity<PagBankSubscriptionDto> criarAssinatura(

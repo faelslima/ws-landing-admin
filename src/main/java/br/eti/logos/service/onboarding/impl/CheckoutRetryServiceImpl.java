@@ -9,6 +9,7 @@ import br.eti.logos.dto.response.CheckoutRetryInfoDto;
 import br.eti.logos.entity.landing.*;
 import br.eti.logos.enums.*;
 import br.eti.logos.repository.*;
+import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.email.EmailService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.pagbank.PagBankService;
@@ -40,6 +41,7 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
     private final PlanoRepository planoRepository;
     private final IgrejaRepository igrejaRepository;
     private final PagBankService pagBankService;
+    private final CupomService cupomService;
     private final PlanoService planoService;
     private final RabbitTemplate rabbitTemplate;
     private final EmailService emailService;
@@ -121,6 +123,9 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
             throw new IllegalStateException("Plano não sincronizado com PagBank");
         }
 
+        // Antes de cancelar a assinatura antiga: cupom inválido não pode deixar efeito colateral
+        var cupomId = cupomService.resolverId(request.getCupom());
+
         // Cancela a assinatura PagBank antiga (best-effort)
         try {
             pagBankService.cancelarAssinatura(assinaturaAntiga.getPagbankSubscriptionId());
@@ -148,6 +153,7 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 .plan(PagBankSubscriptionDto.PagBankPlanRef.builder()
                         .id(plano.getPagbankPlanId())
                         .build())
+                .coupon(PagBankSubscriptionDto.PagBankCouponRef.de(cupomId))
                 .customer(customer)
                 .paymentMethod(List.of(PagBankPaymentMethodDto.builder()
                         .type("CREDIT_CARD")
@@ -274,9 +280,9 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 default -> PagamentoStatusEnum.PENDING;
             };
 
-            var valorCentavos = invoice.getAmount() != null && invoice.getAmount().getValue() != null
-                    ? invoice.getAmount().getValue() : 0;
-            var valor = valorCentavos > 0 ? MoneyUtil.centavosParaReais(valorCentavos) : plano.getValorAnual();
+            // Fatura zerada é válida (cupom de 100%): só usa o valor do plano se o PagBank não informar
+            var valor = invoice.getAmount() != null && invoice.getAmount().getValue() != null
+                    ? MoneyUtil.centavosParaReais(invoice.getAmount().getValue()) : plano.getValorAnual();
 
             var pagamento = Pagamento.builder()
                     .assinatura(assinatura)

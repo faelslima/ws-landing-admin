@@ -1,10 +1,13 @@
 package br.eti.logos.service.pagbank.impl;
 
+import br.eti.logos.core.exception.CupomInvalidoException;
 import br.eti.logos.dto.pagbank.*;
+import br.eti.logos.enums.CupomErroEnum;
 import br.eti.logos.feign.PagBankOrdersFeign;
 import br.eti.logos.feign.PagBankSubscriptionsFeign;
 import br.eti.logos.service.pagbank.PagBankService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import feign.FeignException;
 import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -66,8 +69,54 @@ public class PagBankServiceImpl implements PagBankService {
     @Override
     public PagBankSubscriptionDto criarAssinatura(PagBankSubscriptionDto subscriptionDto) {
         log.info("Criando assinatura no PagBank para plano: {}", subscriptionDto.getPlan().getId());
-        var response = subscriptionsFeign.criarAssinatura(bearerToken(), subscriptionDto);
-        return response.getBody();
+        try {
+            return subscriptionsFeign.criarAssinatura(bearerToken(), subscriptionDto).getBody();
+        } catch (FeignException e) {
+            var erroCupom = subscriptionDto.getCoupon() == null ? null : identificarErroCupom(e);
+            if (erroCupom != null) {
+                log.info("PagBank recusou o cupom {}: {}", subscriptionDto.getCoupon().getId(), erroCupom);
+                throw new CupomInvalidoException(erroCupom);
+            }
+            throw e;
+        }
+    }
+
+    /** @return null se a recusa do PagBank não for sobre o cupom */
+    private CupomErroEnum identificarErroCupom(FeignException e) {
+        String codigo;
+        try {
+            codigo = objectMapper.readTree(e.contentUTF8()).path("error_messages").path(0).path("error").asText();
+        } catch (Exception ex) {
+            return null;
+        }
+        if (!codigo.contains("coupon")) return null;
+        if (codigo.contains("inactivated")) return CupomErroEnum.INATIVO;
+        if (codigo.contains("above_limit")) return CupomErroEnum.LIMITE_ATINGIDO;
+        if (codigo.contains("expired")) return CupomErroEnum.EXPIRADO;
+        if (codigo.contains("not_found")) return CupomErroEnum.NAO_ENCONTRADO;
+        return CupomErroEnum.RECUSADO;
+    }
+
+    @Override
+    public PagBankCouponDto criarCupom(PagBankCouponDto coupon) {
+        return subscriptionsFeign.criarCupom(bearerToken(), coupon);
+    }
+
+    @Override
+    public PagBankCouponDto.Lista listarCupons(String referenceId, int pagina, int limite) {
+        return subscriptionsFeign.listarCupons(bearerToken(), referenceId, pagina, limite);
+    }
+
+    @Override
+    public void ativarCupom(String couponId) {
+        log.info("Ativando cupom no PagBank: {}", couponId);
+        subscriptionsFeign.ativarCupom(bearerToken(), couponId);
+    }
+
+    @Override
+    public void inativarCupom(String couponId) {
+        log.info("Inativando cupom no PagBank: {}", couponId);
+        subscriptionsFeign.inativarCupom(bearerToken(), couponId);
     }
 
     @Override

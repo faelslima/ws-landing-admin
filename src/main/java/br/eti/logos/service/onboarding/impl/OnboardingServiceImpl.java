@@ -10,6 +10,7 @@ import br.eti.logos.entity.igreja.Igreja;
 import br.eti.logos.entity.landing.*;
 import br.eti.logos.enums.*;
 import br.eti.logos.repository.*;
+import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.pagbank.PagBankService;
 import br.eti.logos.service.onboarding.OnboardingService;
 import lombok.RequiredArgsConstructor;
@@ -37,6 +38,7 @@ public class OnboardingServiceImpl implements OnboardingService {
     private final PagamentoRepository pagamentoRepository;
     private final IgrejaRepository igrejaRepository;
     private final PagBankService pagBankService;
+    private final CupomService cupomService;
     private final RabbitTemplate rabbitTemplate;
 
     @Value("${rabbitmq.landing.exchange}")
@@ -84,6 +86,9 @@ public class OnboardingServiceImpl implements OnboardingService {
             throw new IllegalStateException("Plano não sincronizado com PagBank");
         }
 
+        // Cupom inválido interrompe o checkout: nunca cobrar o valor cheio de quem viu o desconto
+        var cupomId = cupomService.resolverId(request.getCupom());
+
         // Upsert de lead: cria NOVO se não existe, promove para QUALIFICADO se já existe
         var cnpjStripped = CnpjValidator.strip(request.getCnpj());
         var lead = leadRepository.findTopByEmailOrderByCriadoEmDesc(request.getEmail())
@@ -114,6 +119,7 @@ public class OnboardingServiceImpl implements OnboardingService {
                 .plan(PagBankSubscriptionDto.PagBankPlanRef.builder()
                         .id(plano.getPagbankPlanId())
                         .build())
+                .coupon(PagBankSubscriptionDto.PagBankCouponRef.de(cupomId))
                 .customer(customer)
                 .paymentMethod(List.of(PagBankPaymentMethodDto.builder()
                         .type("CREDIT_CARD")
@@ -208,9 +214,9 @@ public class OnboardingServiceImpl implements OnboardingService {
             }
 
             var statusPagamento = mapearStatusInvoice(invoice.getStatus());
-            var valorCentavos = invoice.getAmount() != null && invoice.getAmount().getValue() != null
-                    ? invoice.getAmount().getValue() : 0;
-            var valor = valorCentavos > 0 ? MoneyUtil.centavosParaReais(valorCentavos) : valorPlano;
+            // Fatura zerada é válida (cupom de 100%): só usa o valor do plano se o PagBank não informar
+            var valor = invoice.getAmount() != null && invoice.getAmount().getValue() != null
+                    ? MoneyUtil.centavosParaReais(invoice.getAmount().getValue()) : valorPlano;
 
             var pagamento = Pagamento.builder()
                     .assinatura(assinatura)

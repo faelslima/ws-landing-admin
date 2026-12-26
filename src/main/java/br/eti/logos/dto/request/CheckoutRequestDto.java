@@ -52,5 +52,8 @@ public class CheckoutRequestDto {
     @NotBlank
     private String cardSecurityCode;
 
+    /** Código do cupom de desconto (opcional). */
+    private String cupom;
+
     private String lang;
 }

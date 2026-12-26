@@ -15,13 +15,14 @@ import java.util.List;
 @NoArgsConstructor
 @AllArgsConstructor
 @JsonInclude(JsonInclude.Include.NON_NULL)
-@JsonPropertyOrder({"reference_id", "plan", "customer", "payment_method", "amount", "pro_rata"})
+@JsonPropertyOrder({"reference_id", "plan", "coupon", "customer", "payment_method", "amount", "pro_rata"})
 public class PagBankSubscriptionDto {
 
     @JsonProperty("reference_id")
     private String referenceId;
 
     private PagBankPlanRef plan;
+    private PagBankCouponRef coupon;
     private PagBankCustomerDto customer;
     private PagBankSubscriptionAmountDto amount;
 
@@ -44,6 +45,18 @@ public class PagBankSubscriptionDto {
     @AllArgsConstructor
     public static class PagBankPlanRef {
         private String id;
+    }
+
+    @Data
+    @NoArgsConstructor
+    @AllArgsConstructor
+    public static class PagBankCouponRef {
+        private String id;
+
+        /** @return null (campo omitido no JSON) quando não há cupom */
+        public static PagBankCouponRef de(String id) {
+            return id == null ? null : new PagBankCouponRef(id);
+        }
     }
 
     @Data
