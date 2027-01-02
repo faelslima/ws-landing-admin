@@ -12,6 +12,9 @@ public interface PagamentoService {
 
     Page<PagamentoResponseDto> listar(PagamentoStatusEnum status, Pageable pageable);
 
+    /** Pagamentos recebidos que ainda não têm nota fiscal registrada. */
+    Page<PagamentoResponseDto> listarSemNotaFiscal(Pageable pageable);
+
     Page<PagamentoResponseDto> listarPorIgreja(UUID igrejaId, Pageable pageable);
 
     PagamentoResponseDto buscarPorId(UUID id);

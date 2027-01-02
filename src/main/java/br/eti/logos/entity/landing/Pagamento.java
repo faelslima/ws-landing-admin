@@ -65,6 +65,17 @@ public class Pagamento  implements Serializable {
     @Column(length = 1000)
     private String motivoRecusa;
 
+    /** Nota fiscal emitida fora do sistema; nulo = ainda não emitida. */
+    @Column(length = 60)
+    private String nfNumero;
+
+    private OffsetDateTime nfEmitidaEm;
+
+    /** PDF da nota no S3, criptografado: sem o segredo, o arquivo é ilegível. */
+    private String nfArquivoChave;
+
+    private String nfArquivoSegredo;
+
     private OffsetDateTime criadoEm;
 
     @PrePersist

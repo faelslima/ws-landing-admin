@@ -31,4 +31,9 @@ public class PagamentoResponseDto implements Serializable {
     private String dataCriacao;    // ISO 8601
     private Boolean estornavel;
     private String motivoRecusa;
+    private String cnpjIgreja;
+    private String emailCliente;
+    private String nfNumero;
+    private boolean nfArquivo;     // tem PDF guardado
+    private String nfEmitidaEm;    // ISO 8601
 }

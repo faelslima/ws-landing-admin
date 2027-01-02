@@ -22,6 +22,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.UUID;
 
 @Slf4j
@@ -45,6 +46,13 @@ public class PagamentoServiceImpl implements PagamentoService {
             page = pagamentoRepository.findAll(pageable);
         }
         return page.map(this::toDto);
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Page<PagamentoResponseDto> listarSemNotaFiscal(Pageable pageable) {
+        return pagamentoRepository.findAllByStatusInAndNfNumeroIsNull(
+                List.of(PagamentoStatusEnum.PAID, PagamentoStatusEnum.PARTIALLY_REFUNDED), pageable).map(this::toDto);
     }
 
     @Override
@@ -161,6 +169,9 @@ public class PagamentoServiceImpl implements PagamentoService {
         var nomeResponsavel = igreja != null ? igreja.getNomeResponsavel()
                 : (lead != null ? lead.getNomeResponsavel() : null);
 
+        var cnpj = igreja != null && igreja.getCnpj() != null ? igreja.getCnpj()
+                : (lead != null ? lead.getCnpj() : null);
+
         var estornavel = (p.getStatus() == PagamentoStatusEnum.PAID || p.getStatus() == PagamentoStatusEnum.PARTIALLY_REFUNDED)
                 && CalculoDevolucao.estornado(p).compareTo(p.getValor()) < 0;
 
@@ -179,6 +190,11 @@ public class PagamentoServiceImpl implements PagamentoService {
                 .dataCriacao(DateTimeUtil.toIsoString(p.getCriadoEm()))
                 .estornavel(estornavel)
                 .motivoRecusa(p.getMotivoRecusa())
+                .cnpjIgreja(cnpj)
+                .emailCliente(assinatura.getEmailCliente())
+                .nfNumero(p.getNfNumero())
+                .nfArquivo(p.getNfArquivoChave() != null)
+                .nfEmitidaEm(DateTimeUtil.toIsoString(p.getNfEmitidaEm()))
                 .build();
     }
 }

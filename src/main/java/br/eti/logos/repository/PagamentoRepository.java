@@ -15,6 +15,7 @@ import java.time.OffsetDateTime;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.Collection;
 import java.util.UUID;
 
 public interface PagamentoRepository extends JpaRepository<Pagamento, UUID> {
@@ -33,6 +34,8 @@ public interface PagamentoRepository extends JpaRepository<Pagamento, UUID> {
     Optional<Pagamento> travarPorInvoiceId(@Param("invoiceId") String invoiceId);
 
     Optional<Pagamento> findTopByAssinaturaLicencaIdAndStatusInOrderByDataPagamentoDesc(UUID licencaId, Collection<PagamentoStatusEnum> status);
+
+    Page<Pagamento> findAllByStatusInAndNfNumeroIsNull(Collection<PagamentoStatusEnum> status, Pageable pageable);
 
     Page<Pagamento> findAllByStatus(PagamentoStatusEnum status, Pageable pageable);
 
