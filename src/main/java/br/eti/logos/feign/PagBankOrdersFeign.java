@@ -7,12 +7,6 @@ import org.springframework.web.bind.annotation.*;
 @FeignClient(name = "pagbank-orders", url = "${pagbank.orders.url}")
 public interface PagBankOrdersFeign {
 
-    @PostMapping("/charges/{chargeId}/cancel")
-    ResponseEntity<String> cancelarCobranca(
-            @RequestHeader("Authorization") String token,
-            @PathVariable("chargeId") String chargeId,
-            @RequestBody String body);
-
     @GetMapping("/orders/{orderId}")
     ResponseEntity<String> consultarOrder(
             @RequestHeader("Authorization") String token,

@@ -249,14 +249,31 @@ public class PagBankServiceImpl implements PagBankService {
     // ========================================================================
 
     @Override
-    public void cancelarCobranca(String chargeId, Integer valorCentavos) {
-        log.info("Cancelando cobrança no PagBank: {} valor: {}", chargeId, valorCentavos);
+    public void estornarFatura(String invoiceId, Integer valorCentavos) {
         try {
-            String body = objectMapper.writeValueAsString(Map.of("amount", Map.of("value", valorCentavos)));
-            ordersFeign.cancelarCobranca(bearerToken(), chargeId, body);
-        } catch (Exception e) {
-            log.error("Erro ao cancelar cobrança {}: {}", chargeId, e.getMessage());
-            throw new RuntimeException("Falha ao cancelar cobrança no PagBank", e);
+            var resposta = subscriptionsFeign.listarPagamentosDaFatura(bearerToken(), invoiceId);
+            var pagamentos = resposta != null && resposta.getPayments() != null
+                    ? resposta.getPayments() : java.util.List.<br.eti.logos.dto.pagbank.InvoicePaymentsDto.Payment>of();
+
+            var aprovado = pagamentos.stream().filter(p -> "APPROVED".equalsIgnoreCase(p.getStatus())).findFirst();
+            if (aprovado.isEmpty()) {
+                if (pagamentos.stream().anyMatch(p -> "REFUNDED".equalsIgnoreCase(p.getStatus()))) {
+                    log.info("Fatura {} já estava estornada no PagBank", invoiceId);
+                    return;
+                }
+                throw new IllegalStateException("O PagBank não tem pagamento aprovado para esta fatura");
+            }
+
+            var paymentId = aprovado.get().getId();
+            var estorno = subscriptionsFeign.estornarPagamento(bearerToken(), paymentId.replaceAll("[^A-Za-z0-9]", ""),
+                    paymentId, br.eti.logos.dto.pagbank.RefundRequestPagBankDto.de(valorCentavos));
+            if (estorno == null || !"SUCCESS".equalsIgnoreCase(estorno.getStatus())) {
+                throw new IllegalStateException("O PagBank não confirmou o estorno. Confira no PagBank antes de tentar de novo");
+            }
+            log.info("Fatura {} estornada no PagBank: {}", invoiceId, estorno.getId());
+        } catch (FeignException e) {
+            log.error("Estorno da fatura {} não confirmado pelo PagBank: {}", invoiceId, e.getMessage());
+            throw new IllegalStateException("O PagBank não confirmou o estorno. Confira no PagBank antes de tentar de novo", e);
         }
     }
 

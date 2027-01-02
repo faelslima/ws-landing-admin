@@ -140,6 +140,19 @@ public interface PagBankSubscriptionsFeign {
             @RequestHeader("Authorization") String token,
             @PathVariable("subscriptionId") String subscriptionId);
 
+    @GetMapping("/invoices/{invoiceId}/payments")
+    br.eti.logos.dto.pagbank.InvoicePaymentsDto listarPagamentosDaFatura(
+            @RequestHeader("Authorization") String token,
+            @PathVariable("invoiceId") String invoiceId);
+
+    /** O valor é obrigatório (a documentação diz que não) e precisa ser o integral da fatura: não há estorno parcial. */
+    @PostMapping("/payments/{paymentId}/refunds")
+    br.eti.logos.dto.pagbank.RefundResponseDto estornarPagamento(
+            @RequestHeader("Authorization") String token,
+            @RequestHeader("x-idempotency-key") String chave,
+            @PathVariable("paymentId") String paymentId,
+            @RequestBody br.eti.logos.dto.pagbank.RefundRequestPagBankDto estorno);
+
     // Customers
     @GetMapping("/customers")
     CustomersListDto listarClientes(

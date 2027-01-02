@@ -14,6 +14,7 @@ import br.eti.logos.entity.landing.WebhookEvent;
 import br.eti.logos.enums.*;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.email.EmailService;
+import br.eti.logos.service.licenca.VigenciaLicenca;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
 import br.eti.logos.service.onboarding.ProvisionamentoService;
@@ -51,6 +52,8 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
     private final RabbitTemplate rabbitTemplate;
     private final ObjectMapper objectMapper;
     private final br.eti.logos.service.pagbank.PagBankService pagBankService;
+    private final VigenciaLicenca vigenciaLicenca;
+    private final IgrejaRepository igrejaRepository;
 
     @Value("${rabbitmq.landing.exchange}")
     private String exchange;
@@ -247,6 +250,14 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
                 .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
                 .build());
 
+        // Aviso repetido não reinicia o prazo de arrependimento nem apaga um estorno já registrado
+        if (pagamento.getDataPagamento() != null && (pagamento.getStatus() == PagamentoStatusEnum.PAID
+                || pagamento.getStatus() == PagamentoStatusEnum.PARTIALLY_REFUNDED
+                || pagamento.getStatus() == PagamentoStatusEnum.REFUNDED)) {
+            vigenciaLicenca.estenderPeriodoPago(assinatura.getLicenca(), fatura);
+            return;
+        }
+
         pagamento.setStatus(PagamentoStatusEnum.PAID);
         pagamento.setValor(valorDaFatura(fatura));
         pagamento.setDataPagamento(OffsetDateTime.now());
@@ -255,6 +266,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
 
         assinatura.setDataProximaFatura(OffsetDateTime.now().plusYears(1));
         assinaturaRepository.save(assinatura);
+        vigenciaLicenca.estenderPeriodoPago(assinatura.getLicenca(), fatura);
 
         log.info("Invoice paga: {} - Valor: R$ {}", fatura.getId(), pagamento.getValor());
     }
@@ -296,14 +308,9 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var subscriptionId = resource.path("id").asText();
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
             if (!confirmaSituacao(subscriptionId, "CANCELED", "EXPIRED")) return;
-            assinatura.setStatus(AssinaturaStatusEnum.CANCELED);
-            assinatura.setDataCancelamento(OffsetDateTime.now());
-            assinaturaRepository.save(assinatura);
+            if (vigenciaLicenca.cancelarRenovacao(assinatura, "Assinatura cancelada no PagBank")) return;
 
             var licenca = assinatura.getLicenca();
-            licenca.setStatus(LicencaStatusEnum.CANCELADA);
-            licenca.setDataCancelamento(OffsetDateTime.now());
-            licencaRepository.save(licenca);
 
             if (igrejaTemOutraLicenca(licenca)) {
                 log.info("Igreja {} tem outra licença em vigor — suspensão não publicada", licenca.getIgrejaId());
@@ -373,23 +380,8 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
                 var invoices = invoicesDto != null ? invoicesDto.getInvoices() : null;
                 if (invoices != null && !invoices.isEmpty()) {
                     invoices.stream()
-                        .filter(inv -> "PAID".equals(inv.getStatus()))
-                        .findFirst()
-                        .ifPresent(invoice -> {
-                            var pagamento = pagamentoRepository.findByPagbankInvoiceId(invoice.getId())
-                                .orElseGet(() -> Pagamento.builder()
-                                    .assinatura(assinatura)
-                                    .pagbankInvoiceId(invoice.getId())
-                                    .valor(MoneyUtil.centavosParaReais(
-                                        invoice.getAmount() != null && invoice.getAmount().getValue() != null
-                                            ? invoice.getAmount().getValue() : 0))
-                                    .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
-                                    .build());
-                            pagamento.setStatus(PagamentoStatusEnum.PAID);
-                            pagamento.setDataPagamento(OffsetDateTime.now());
-                            pagamentoRepository.save(pagamento);
-                            log.info("Cobrança recorrente registrada: {} - subscription: {}", invoice.getId(), subscriptionId);
-                        });
+                        .filter(inv -> "PAID".equalsIgnoreCase(inv.getStatus()))
+                        .forEach(inv -> registrarFaturaPaga(assinatura, inv));
                 }
             } catch (Exception e) {
                 log.error("Erro ao buscar invoices da recorrência {}: {}", subscriptionId, e.getMessage());
@@ -440,14 +432,21 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
 
         registrarFaturaPaga(assinatura, fatura);
 
-        // Reativa usuarios no ws-security se a licença estava suspensa ou cancelada
+        // Reativa usuarios no ws-security se a licença estava suspensa, cancelada ou expirada
         var licenca = assinatura.getLicenca();
         // (só com a assinatura ativa: fatura antiga paga não religa quem cancelou)
-        if ((licenca.getStatus() == LicencaStatusEnum.SUSPENSA || licenca.getStatus() == LicencaStatusEnum.CANCELADA)
+        if ((licenca.getStatus() == LicencaStatusEnum.SUSPENSA || licenca.getStatus() == LicencaStatusEnum.CANCELADA
+                || licenca.getStatus() == LicencaStatusEnum.EXPIRADA)
                 && confirmaSituacao(subscriptionId, "ACTIVE")) {
             licenca.setStatus(LicencaStatusEnum.ATIVA);
             licenca.setDataSuspensao(null);
+            licenca.setDataCancelamento(null);
+            licenca.setMotivoCancelamento(null);
             licencaRepository.save(licenca);
+            igrejaRepository.findById(licenca.getIgrejaId()).ifPresent(igreja -> {
+                igreja.setAtivo(true);
+                igrejaRepository.save(igreja);
+            });
 
             publicarReativacao(licenca);
         }
@@ -508,11 +507,21 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
                 && "ACTIVE".equalsIgnoreCase(consultarNoPagBank(subscriptionId).getStatus());
     }
 
+    private boolean estornoFeitoPeloPainel(Pagamento pagamento) {
+        return pagamento.getStatus() == PagamentoStatusEnum.REFUNDED
+                || (pagamento.getStatus() == PagamentoStatusEnum.PARTIALLY_REFUNDED && pagamento.getAssinatura() != null
+                    && pagamento.getAssinatura().getLicenca().getStatus() == LicencaStatusEnum.CANCELADA);
+    }
+
     private void processarInvoiceRefunded(JsonNode json) {
         var resource = json.has("resource") ? json.path("resource") : json;
         var invoiceId = resource.path("id").asText();
 
-        pagamentoRepository.findByPagbankInvoiceId(invoiceId).ifPresent(pagamento -> {
+        pagamentoRepository.travarPorInvoiceId(invoiceId).ifPresent(pagamento -> {
+            if (estornoFeitoPeloPainel(pagamento)) {
+                log.info("Estorno da invoice {} já registrado pelo painel", invoiceId);
+                return;
+            }
             if (estornoDesmentidoPeloPagBank(pagamento)) {
                 log.error("Aviso de estorno não confirmado, conferir no PagBank: invoice={}", invoiceId);
                 return;

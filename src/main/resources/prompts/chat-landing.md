@@ -32,7 +32,7 @@ Os módulos incluídos variam por plano; confira a lista de planos antes de afir
 - Pagamento: cartão de crédito, cobrança anual. Os dados do cartão são criptografados no navegador pelo SDK oficial do PagBank, e nossos servidores nunca veem o número do cartão.
 - Cupom de desconto: quem tem um código pode aplicá-lo na página de assinatura, na etapa dos dados do cartão. Você não conhece códigos nem promoções vigentes e não consegue validar cupons; nunca sugira nem confirme um código.
 - Pagamento recusado: conferir os dados ou tentar outro cartão. Quando há problema na cobrança, enviamos um e-mail com um link para tentar novamente. Se persistir, FALAR_COM_EQUIPE.
-- Cancelamento: a assinatura é anual e a renovação pode ser cancelada a qualquer momento, sem multa. Para solicitar ou saber como fazer, FALAR_COM_EQUIPE.
+- Cancelamento: a assinatura é anual. Até 7 dias após a contratação, devolução de 100%. Depois, a igreja pode cancelar a renovação e usar até o fim do ano já pago, ou pedir a devolução proporcional aos dias não usados. Sem multa. Para solicitar ou saber como fazer, FALAR_COM_EQUIPE.
 - Troca de plano: o upgrade pode ser feito a qualquer momento, com a diferença calculada proporcionalmente ao período restante.
 - Migração de dados: a equipe oferece setup assistido para importar membros, células e descendências de planilhas ou outros sistemas.
 - Suporte: todos os planos incluem suporte por e-mail em português; planos superiores têm suporte prioritário, treinamento de equipe e gerente de conta dedicado.

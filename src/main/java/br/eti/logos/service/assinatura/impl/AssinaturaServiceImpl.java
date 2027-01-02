@@ -8,6 +8,7 @@ import br.eti.logos.repository.AssinaturaRepository;
 import br.eti.logos.repository.IgrejaRepository;
 import br.eti.logos.repository.LicencaRepository;
 import br.eti.logos.service.assinatura.AssinaturaService;
+import br.eti.logos.service.licenca.VigenciaLicenca;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
@@ -27,6 +28,7 @@ public class AssinaturaServiceImpl implements AssinaturaService {
     private final AssinaturaRepository assinaturaRepository;
     private final LicencaRepository licencaRepository;
     private final IgrejaRepository igrejaRepository;
+    private final VigenciaLicenca vigenciaLicenca;
 
     @Override
     @Transactional(readOnly = true)
@@ -75,19 +77,17 @@ public class AssinaturaServiceImpl implements AssinaturaService {
                                   LicencaStatusEnum statusLicenca,
                                   String motivo) {
         assinaturaRepository.findByPagbankSubscriptionId(pagbankSubscriptionId).ifPresentOrElse(assinatura -> {
-            assinatura.setStatus(statusAssinatura);
             if (statusAssinatura == AssinaturaStatusEnum.CANCELED) {
-                assinatura.setDataCancelamento(OffsetDateTime.now());
-                assinatura.setMotivoCancelamento(motivo);
+                // Sem período pago em vigor, o bloqueio no i12 vem do aviso de cancelamento do PagBank
+                vigenciaLicenca.cancelarRenovacao(assinatura, motivo);
+                return;
             }
+            assinatura.setStatus(statusAssinatura);
             assinaturaRepository.save(assinatura);
 
             licencaRepository.findById(assinatura.getLicenca().getId()).ifPresent(licenca -> {
                 licenca.setStatus(statusLicenca);
-                if (statusLicenca == LicencaStatusEnum.CANCELADA) {
-                    licenca.setDataCancelamento(OffsetDateTime.now());
-                    licenca.setMotivoCancelamento(motivo);
-                } else if (statusLicenca == LicencaStatusEnum.SUSPENSA) {
+                if (statusLicenca == LicencaStatusEnum.SUSPENSA) {
                     licenca.setDataSuspensao(OffsetDateTime.now());
                 } else if (statusLicenca == LicencaStatusEnum.ATIVA) {
                     licenca.setDataSuspensao(null);

@@ -23,4 +23,7 @@ public class RefundRequestDto {
     private BigDecimal valor;
 
     private String motivo;
+
+    /** O dinheiro já foi devolvido fora do sistema: só registra, sem chamar o PagBank. */
+    private boolean devolvidoPorFora;
 }

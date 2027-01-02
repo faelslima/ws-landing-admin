@@ -30,5 +30,8 @@ public interface LicencaService {
 
     void inativarIgreja(String igrejaId, String motivo);
 
+    /** Cancela e bloqueia na hora, mesmo com período pago em vigor. */
+    void encerrarAcesso(UUID licencaId, String motivo);
+
     void verificarLicencasExpiradas();
 }

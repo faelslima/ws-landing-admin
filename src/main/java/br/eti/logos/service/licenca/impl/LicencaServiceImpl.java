@@ -9,6 +9,7 @@ import br.eti.logos.enums.LicencaStatusEnum;
 import br.eti.logos.entity.landing.Lead;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.licenca.LicencaService;
+import br.eti.logos.service.licenca.VigenciaLicenca;
 import br.eti.logos.service.pagbank.PagBankService;
 import br.eti.logos.service.saga.OnboardingSagaPublisher;
 import lombok.RequiredArgsConstructor;
@@ -21,6 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.UUID;
 
 @Slf4j
@@ -35,6 +37,7 @@ public class LicencaServiceImpl implements LicencaService {
     private final PlanoRepository planoRepository;
     private final PagBankService pagBankService;
     private final OnboardingSagaPublisher sagaPublisher;
+    private final VigenciaLicenca vigenciaLicenca;
 
     @Override
     @Transactional(readOnly = true)
@@ -127,7 +130,8 @@ public class LicencaServiceImpl implements LicencaService {
         licencaRepository.save(licenca);
 
         var assinatura = assinaturaRepository.findByLicencaId(licencaId).orElse(null);
-        if (assinatura != null) {
+        // Renovação já cancelada: no PagBank não há mais o que pausar
+        if (assinatura != null && assinatura.getStatus() != AssinaturaStatusEnum.CANCELED) {
             if (assinatura.getPagbankSubscriptionId() != null) {
                 pagBankService.suspenderAssinatura(assinatura.getPagbankSubscriptionId());
             }
@@ -150,11 +154,20 @@ public class LicencaServiceImpl implements LicencaService {
     @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
     public void reativar(UUID licencaId) {
         var licenca = findById(licencaId);
+        var assinaturaAtual = assinaturaRepository.findByLicencaId(licencaId);
+        var renovacaoCancelada = assinaturaAtual
+                .filter(a -> a.getStatus() == AssinaturaStatusEnum.CANCELED).isPresent();
+        if (renovacaoCancelada && licenca.getDataExpiracao() != null
+                && licenca.getDataExpiracao().isBefore(OffsetDateTime.now())) {
+            throw new IllegalStateException("Assinatura cancelada e período pago encerrado: libere uma nova licença para a igreja");
+        }
+
         licenca.setStatus(LicencaStatusEnum.ATIVA);
         licenca.setDataSuspensao(null);
         licencaRepository.save(licenca);
 
-        assinaturaRepository.findByLicencaId(licencaId).ifPresent(assinatura -> {
+        // Cancelamento no PagBank é definitivo: volta só o acesso, até o fim do período pago
+        assinaturaAtual.filter(a -> !renovacaoCancelada).ifPresent(assinatura -> {
             if (assinatura.getPagbankSubscriptionId() != null) {
                 pagBankService.reativarAssinatura(assinatura.getPagbankSubscriptionId());
             }
@@ -178,22 +191,31 @@ public class LicencaServiceImpl implements LicencaService {
     @Transactional
     @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
     public void cancelar(UUID licencaId, String motivo) {
-        var licenca = findById(licencaId);
+        cancelar(findById(licencaId), motivo, false);
+    }
+
+    @Override
+    @Transactional
+    @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
+    public void encerrarAcesso(UUID licencaId, String motivo) {
+        cancelar(findById(licencaId), motivo, true);
+    }
+
+    private void cancelar(Licenca licenca, String motivo, boolean bloquearAgora) {
+        var assinatura = assinaturaRepository.findByLicencaId(licenca.getId()).orElse(null);
+        var mantemAcesso = false;
+        if (assinatura != null) {
+            if (assinatura.getPagbankSubscriptionId() != null && assinatura.getStatus() != AssinaturaStatusEnum.CANCELED) {
+                pagBankService.cancelarAssinatura(assinatura.getPagbankSubscriptionId());
+            }
+            mantemAcesso = vigenciaLicenca.cancelarRenovacao(assinatura, motivo);
+        }
+        if (mantemAcesso && !bloquearAgora) return;
+
         licenca.setStatus(LicencaStatusEnum.CANCELADA);
         licenca.setDataCancelamento(OffsetDateTime.now());
         licenca.setMotivoCancelamento(motivo);
         licencaRepository.save(licenca);
-
-        var assinatura = assinaturaRepository.findByLicencaId(licencaId).orElse(null);
-        if (assinatura != null) {
-            if (assinatura.getPagbankSubscriptionId() != null) {
-                pagBankService.cancelarAssinatura(assinatura.getPagbankSubscriptionId());
-            }
-            assinatura.setStatus(AssinaturaStatusEnum.CANCELED);
-            assinatura.setDataCancelamento(OffsetDateTime.now());
-            assinatura.setMotivoCancelamento(motivo);
-            assinaturaRepository.save(assinatura);
-        }
 
         // Revogar = inativar igreja + usuários vinculados no ws-security
         inativarIgrejaLocal(licenca.getIgrejaId());
@@ -202,7 +224,7 @@ public class LicencaServiceImpl implements LicencaService {
                 assinatura != null ? assinatura.getId().toString() : null,
                 motivo);
 
-        log.info("Licença cancelada: {} - Motivo: {}", licencaId, motivo);
+        log.info("Licença cancelada: {} - Motivo: {}", licenca.getId(), motivo);
     }
 
     @Override
@@ -211,8 +233,8 @@ public class LicencaServiceImpl implements LicencaService {
     public void inativarIgreja(String igrejaId, String motivo) {
         var licenca = licencaRepository.findByIgrejaId(igrejaId).orElse(null);
         if (licenca != null) {
-            // cancelar() já inativa a igreja e publica a suspensão da saga
-            cancelar(licenca.getId(), motivo);
+            // Inativar corta o acesso na hora, mesmo com período pago em vigor
+            cancelar(licenca, motivo, true);
         } else {
             // Igreja sem licença: inativa localmente e sinaliza o ws-security
             inativarIgrejaLocal(igrejaId);
@@ -233,10 +255,16 @@ public class LicencaServiceImpl implements LicencaService {
     @Transactional
     @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
     public void verificarLicencasExpiradas() {
-        var expiradas = licencaRepository.findExpiradas();
+        var expiradas = licencaRepository.findExpiradas().stream().filter(l -> !renovacaoEmDia(l)).toList();
         for (var licenca : expiradas) {
             licenca.setStatus(LicencaStatusEnum.EXPIRADA);
             licencaRepository.save(licenca);
+
+            if (licencaRepository.existsByIgrejaIdAndIdNotAndStatusIn(licenca.getIgrejaId(), licenca.getId(),
+                    List.of(LicencaStatusEnum.ATIVA, LicencaStatusEnum.TRIAL))) {
+                log.info("Igreja {} tem outra licença em vigor — acesso mantido", licenca.getIgrejaId());
+                continue;
+            }
 
             inativarIgrejaLocal(licenca.getIgrejaId());
             // Expiração também revoga: inativa igreja + usuários vinculados no ws-security
@@ -244,6 +272,27 @@ public class LicencaServiceImpl implements LicencaService {
         }
         if (!expiradas.isEmpty()) {
             log.info("Licenças expiradas processadas: {}", expiradas.size());
+        }
+    }
+
+    /** O aviso da renovação pode atrasar ou se perder: antes de bloquear quem paga, confere no PagBank. */
+    private boolean renovacaoEmDia(Licenca licenca) {
+        var assinatura = assinaturaRepository.findByLicencaId(licenca.getId()).orElse(null);
+        if (assinatura == null || assinatura.getPagbankSubscriptionId() == null
+                || (assinatura.getStatus() != AssinaturaStatusEnum.ACTIVE && assinatura.getStatus() != AssinaturaStatusEnum.OVERDUE)) {
+            return false;
+        }
+        var subscriptionId = assinatura.getPagbankSubscriptionId();
+        try {
+            if (!"ACTIVE".equalsIgnoreCase(pagBankService.buscarAssinaturaPorId(subscriptionId).getStatus())) return false;
+            var faturas = pagBankService.listarFaturasAdmin(subscriptionId);
+            if (faturas != null && faturas.getInvoices() != null) {
+                faturas.getInvoices().forEach(f -> vigenciaLicenca.estenderPeriodoPago(licenca, f));
+            }
+            return true;
+        } catch (Exception e) {
+            log.error("Renovação da subscription {} não conferida, nova tentativa amanhã: {}", subscriptionId, e.getMessage());
+            return true;
         }
     }
 
@@ -265,7 +314,8 @@ public class LicencaServiceImpl implements LicencaService {
 
         // dataProximaCobranca vem da assinatura, não da licença
         var assinatura = assinaturaRepository.findByLicencaId(licenca.getId()).orElse(null);
-        var dataProximaCobranca = assinatura != null ? assinatura.getDataProximaFatura() : null;
+        var dataProximaCobranca = assinatura != null && assinatura.getStatus() != AssinaturaStatusEnum.CANCELED
+                ? assinatura.getDataProximaFatura() : null;
 
         return LicencaResponseDto.builder()
                 .id(licenca.getId())

@@ -1,9 +1,12 @@
 package br.eti.logos.controller.admin;
 
+import br.eti.logos.dto.request.CancelarComDevolucaoRequestDto;
 import br.eti.logos.dto.request.LicencaManualRequestDto;
+import br.eti.logos.dto.response.DevolucaoCancelamentoDto;
 import br.eti.logos.dto.response.LicencaResponseDto;
 import br.eti.logos.enums.LicencaStatusEnum;
 import br.eti.logos.service.licenca.LicencaService;
+import br.eti.logos.service.pagamento.DevolucaoService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -20,6 +23,7 @@ import java.util.UUID;
 public class AdminLicencaApi {
 
     private final LicencaService licencaService;
+    private final DevolucaoService devolucaoService;
 
     @GetMapping
 
@@ -60,6 +64,18 @@ public class AdminLicencaApi {
 
     public ResponseEntity<Void> cancelar(@PathVariable UUID id, @RequestBody Map<String, String> body) {
         licencaService.cancelar(id, body.get("motivo"));
+        return ResponseEntity.ok().build();
+    }
+
+    @GetMapping("/{id}/devolucao")
+    public ResponseEntity<DevolucaoCancelamentoDto> calcularDevolucao(@PathVariable UUID id) {
+        return ResponseEntity.ok(devolucaoService.calcular(id));
+    }
+
+    @PutMapping("/{id}/cancelar-com-devolucao")
+    public ResponseEntity<Void> cancelarComDevolucao(@PathVariable UUID id,
+                                                     @Valid @RequestBody CancelarComDevolucaoRequestDto request) {
+        devolucaoService.cancelarComDevolucao(id, request);
         return ResponseEntity.ok().build();
     }
 

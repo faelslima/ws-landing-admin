@@ -3,6 +3,7 @@ package br.eti.logos.controller.admin;
 import br.eti.logos.dto.request.RefundRequestDto;
 import br.eti.logos.dto.response.PagamentoResponseDto;
 import br.eti.logos.enums.PagamentoStatusEnum;
+import br.eti.logos.service.pagamento.DevolucaoService;
 import br.eti.logos.service.pagamento.PagamentoService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -20,6 +21,7 @@ import java.util.UUID;
 public class AdminPagamentoApi {
 
     private final PagamentoService pagamentoService;
+    private final DevolucaoService devolucaoService;
 
     @GetMapping
 
@@ -45,7 +47,7 @@ public class AdminPagamentoApi {
     @PostMapping("/estorno")
 
     public ResponseEntity<Void> estornar(@RequestBody @Valid RefundRequestDto request) {
-        pagamentoService.estornar(request);
+        devolucaoService.estornar(request);
         return ResponseEntity.ok().build();
     }
 

@@ -65,7 +65,8 @@ public interface PagBankService {
     void retentarFatura(String subscriptionId);
 
     // Orders
-    void cancelarCobranca(String chargeId, Integer valorCentavos);
+    /** Devolve o valor integral. Lança exceção se o PagBank não confirmar. */
+    void estornarFatura(String invoiceId, Integer valorCentavos);
 
     // Webhooks
     PagBankNotificationPreferencesDto consultarPreferenciasNotificacao();

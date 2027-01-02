@@ -12,6 +12,7 @@ import br.eti.logos.enums.LicencaStatusEnum;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.email.EmailService;
+import br.eti.logos.service.licenca.VigenciaLicenca;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
 import br.eti.logos.service.onboarding.ProvisionamentoService;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -43,7 +45,8 @@ class WebhookProcessorServiceImplTest {
     private final PagBankService pagBank = mock(PagBankService.class);
     private final WebhookProcessorServiceImpl service = new WebhookProcessorServiceImpl(
             mock(WebhookEventRepository.class), assinaturas, licencas, pagamentos, mock(LeadRepository.class),
-            onboarding, retry, provisionamento, mock(EmailService.class), rabbit, new ObjectMapper(), pagBank);
+            onboarding, retry, provisionamento, mock(EmailService.class), rabbit, new ObjectMapper(), pagBank,
+            new VigenciaLicenca(assinaturas, licencas, pagamentos), mock(IgrejaRepository.class));
 
     private final Licenca licenca = Licenca.builder().id(UUID.randomUUID()).igrejaId("IGREJA").status(LicencaStatusEnum.ATIVA).build();
     private final Assinatura assinatura = Assinatura.builder().id(UUID.randomUUID()).licenca(licenca)
@@ -101,11 +104,57 @@ class WebhookProcessorServiceImplTest {
     }
 
     @Test
-    void cancelamentoConfirmadoBloqueia() {
+    void cancelamentoSemPeriodoPagoBloqueia() {
+        licenca.setDataExpiracao(OffsetDateTime.now().minusDays(1));
         noPagBank("CANCELED");
         aviso("subscription.canceled", "CANCELED");
         assertThat(licenca.getStatus()).isEqualTo(LicencaStatusEnum.CANCELADA);
         verify(rabbit).convertAndSend(any(), any(), any(LicenseSuspensionEvent.class));
+    }
+
+    @Test
+    void cancelamentoComPeriodoPagoMantemOAcesso() {
+        assinatura.setStatus(AssinaturaStatusEnum.ACTIVE);
+        licenca.setDataExpiracao(OffsetDateTime.now().plusMonths(6));
+        noPagBank("CANCELED");
+        aviso("subscription.canceled", "CANCELED");
+        aviso("subscription.canceled", "CANCELED");
+        assertThat(assinatura.getStatus()).isEqualTo(AssinaturaStatusEnum.CANCELED);
+        assertThat(licenca.getStatus()).isEqualTo(LicencaStatusEnum.ATIVA);
+        assertThat(licenca.getDataCancelamento()).isNotNull();
+        verifyNoInteractions(rabbit);
+    }
+
+    @Test
+    void cancelamentoDepoisDeEstornoBloqueiaNaHora() {
+        assinatura.setStatus(AssinaturaStatusEnum.ACTIVE);
+        licenca.setDataExpiracao(OffsetDateTime.now().plusMonths(6));
+        when(pagamentos.findTopByAssinaturaIdAndStatusInOrderByDataPagamentoDesc(any(), any()))
+                .thenReturn(Optional.of(Pagamento.builder().status(PagamentoStatusEnum.REFUNDED).build()));
+        noPagBank("CANCELED");
+        aviso("subscription.canceled", "CANCELED");
+        assertThat(licenca.getStatus()).isEqualTo(LicencaStatusEnum.CANCELADA);
+        verify(rabbit).convertAndSend(any(), any(), any(LicenseSuspensionEvent.class));
+    }
+
+    @Test
+    void renovacaoPagaEstendeUmAnoUmaVezSo() {
+        var emissao = OffsetDateTime.now().minusHours(2);
+        licenca.setDataExpiracao(emissao);
+        fatura("PAID", emissao.toString());
+        faturaPaga();
+        faturaPaga();
+        assertThat(licenca.getDataExpiracao()).isEqualTo(emissao.plusYears(1));
+    }
+
+    @Test
+    void renovacaoPagaComAtrasoReligaQuemExpirou() {
+        licenca.setStatus(LicencaStatusEnum.EXPIRADA);
+        fatura("PAID");
+        noPagBank("ACTIVE");
+        faturaPaga();
+        assertThat(licenca.getStatus()).isEqualTo(LicencaStatusEnum.ATIVA);
+        verify(rabbit).convertAndSend(any(), any(), any(LicenseReactivationEvent.class));
     }
 
     @Test
@@ -165,6 +214,26 @@ class WebhookProcessorServiceImplTest {
     }
 
     @Test
+    void avisoDoEstornoFeitoNoPainelNaoEnviaCobrancaNemCancelaDeNovo() {
+        pagamentoGravado().setStatus(PagamentoStatusEnum.REFUNDED);
+        estorno();
+        verify(pagamentos, never()).save(any());
+        verifyNoInteractions(rabbit, pagBank);
+    }
+
+    @Test
+    void avisoRepetidoNaoReiniciaOPrazoNemApagaEstorno() {
+        var pago = OffsetDateTime.now().minusDays(30);
+        var pagamento = pagamentoGravado();
+        pagamento.setDataPagamento(pago);
+        pagamento.setStatus(PagamentoStatusEnum.PARTIALLY_REFUNDED);
+        fatura("PAID");
+        faturaPaga();
+        assertThat(pagamento.getDataPagamento()).isEqualTo(pago);
+        assertThat(pagamento.getStatus()).isEqualTo(PagamentoStatusEnum.PARTIALLY_REFUNDED);
+    }
+
+    @Test
     void conferenciaLiberaPendenteQuePagouERegistraAReceita() {
         noPagBank("ACTIVE");
         fatura("PAID");
@@ -207,6 +276,7 @@ class WebhookProcessorServiceImplTest {
         var pagamento = Pagamento.builder().id(UUID.randomUUID()).assinatura(assinatura).pagbankInvoiceId("INVO_1")
                 .status(PagamentoStatusEnum.PAID).build();
         when(pagamentos.findByPagbankInvoiceId("INVO_1")).thenReturn(Optional.of(pagamento));
+        when(pagamentos.travarPorInvoiceId("INVO_1")).thenReturn(Optional.of(pagamento));
         return pagamento;
     }
 
@@ -216,8 +286,12 @@ class WebhookProcessorServiceImplTest {
     }
 
     private void fatura(String status) {
+        fatura(status, null);
+    }
+
+    private void fatura(String status, String emissao) {
         when(pagBank.listarFaturasAdmin("SUBS_1")).thenReturn(InvoicesListDto.builder().invoices(List.of(
-                InvoicesListDto.InvoiceDetail.builder().id("INVO_1").status(status)
+                InvoicesListDto.InvoiceDetail.builder().id("INVO_1").status(status).createdAt(emissao)
                         .amount(new InvoicesListDto.Amount(122700, "BRL")).build())).build());
     }
 

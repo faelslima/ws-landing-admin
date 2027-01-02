@@ -4,24 +4,23 @@ import br.eti.logos.core.util.DateTimeUtil;
 import br.eti.logos.core.util.MoneyUtil;
 import br.eti.logos.dto.request.RefundRequestDto;
 import br.eti.logos.dto.response.PagamentoResponseDto;
-import br.eti.logos.dto.saga.LicenseSuspensionEvent;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.AssinaturaRepository;
 import br.eti.logos.repository.IgrejaRepository;
 import br.eti.logos.repository.LeadRepository;
 import br.eti.logos.repository.PagamentoRepository;
+import br.eti.logos.service.pagamento.CalculoDevolucao;
 import br.eti.logos.service.pagamento.PagamentoService;
 import br.eti.logos.service.pagbank.PagBankService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 
@@ -35,13 +34,6 @@ public class PagamentoServiceImpl implements PagamentoService {
     private final IgrejaRepository igrejaRepository;
     private final LeadRepository leadRepository;
     private final PagBankService pagBankService;
-    private final RabbitTemplate rabbitTemplate;
-
-    @Value("${rabbitmq.landing.exchange}")
-    private String exchange;
-
-    @Value("${rabbitmq.landing.saga.license.suspension.routing.key}")
-    private String sagaLicenseSuspensionRoutingKey;
 
     @Override
     @Transactional(readOnly = true)
@@ -69,49 +61,54 @@ public class PagamentoServiceImpl implements PagamentoService {
     }
 
     @Override
+    @Transactional(readOnly = true)
+    public void validarEstorno(RefundRequestDto request) {
+        valorDoEstorno(findById(request.getPagamentoId()), request);
+    }
+
+    @Override
     @Transactional
     public void estornar(RefundRequestDto request) {
-        var pagamento = findById(request.getPagamentoId());
+        var pagamento = pagamentoRepository.travarPorId(request.getPagamentoId())
+                .orElseThrow(() -> new IllegalArgumentException("Pagamento não encontrado: " + request.getPagamentoId()));
+        var valor = valorDoEstorno(pagamento, request);
 
-        if (pagamento.getStatus() != PagamentoStatusEnum.PAID) {
-            throw new IllegalStateException("Apenas pagamentos com status PAID podem ser estornados");
+        if (!request.isDevolvidoPorFora()) {
+            pagBankService.estornarFatura(pagamento.getPagbankInvoiceId(), MoneyUtil.reaisParaCentavos(valor));
         }
 
-        var estornoTotal = request.getValor() != null
-                ? request.getValor()
-                : pagamento.getValor();
-
-        if (pagamento.getPagbankChargeId() != null) {
-            pagBankService.cancelarCobranca(pagamento.getPagbankChargeId(), MoneyUtil.reaisParaCentavos(estornoTotal));
-        }
-
-        if (estornoTotal.compareTo(pagamento.getValor()) >= 0) {
-            pagamento.setStatus(PagamentoStatusEnum.REFUNDED);
-        } else {
-            pagamento.setStatus(PagamentoStatusEnum.PARTIALLY_REFUNDED);
-        }
-        pagamento.setValorEstornado(pagamento.getValorEstornado().add(estornoTotal));
+        var totalEstornado = CalculoDevolucao.estornado(pagamento).add(valor);
+        pagamento.setStatus(totalEstornado.compareTo(pagamento.getValor()) >= 0
+                ? PagamentoStatusEnum.REFUNDED : PagamentoStatusEnum.PARTIALLY_REFUNDED);
+        pagamento.setValorEstornado(totalEstornado);
         pagamento.setDataEstorno(OffsetDateTime.now());
         pagamento.setMotivoEstorno(request.getMotivo());
         pagamentoRepository.save(pagamento);
 
-        log.info("Pagamento estornado: {} - Valor: R$ {}", pagamento.getId(), estornoTotal);
+        log.info("Pagamento estornado {}: {} - Valor: R$ {}",
+                request.isDevolvidoPorFora() ? "por fora" : "no PagBank", pagamento.getId(), valor);
+    }
 
-        // Se não restou nenhum PAID na assinatura, suspender usuarios no ws-security
-        var assinatura = pagamento.getAssinatura();
-        var temPagamentoAtivo = !pagamentoRepository
-                .findAllByAssinaturaIdAndStatus(assinatura.getId(), PagamentoStatusEnum.PAID)
-                .isEmpty();
-        if (!temPagamentoAtivo) {
-            var licenca = assinatura.getLicenca();
-            var suspensionEvent = LicenseSuspensionEvent.builder()
-                    .igrejaId(licenca.getIgrejaId())
-                    .assinaturaId(assinatura.getId().toString())
-                    .motivo("Estorno de pagamento — sem cobertura ativa")
-                    .build();
-            rabbitTemplate.convertAndSend(exchange, sagaLicenseSuspensionRoutingKey, suspensionEvent);
-            log.info("Suspensão publicada após estorno total: igrejaId={}", licenca.getIgrejaId());
+    private BigDecimal valorDoEstorno(Pagamento pagamento, RefundRequestDto request) {
+        if (pagamento.getStatus() != PagamentoStatusEnum.PAID && pagamento.getStatus() != PagamentoStatusEnum.PARTIALLY_REFUNDED) {
+            throw new IllegalStateException("Este pagamento não pode ser estornado: situação " + pagamento.getStatus());
         }
+        var saldo = pagamento.getValor().subtract(CalculoDevolucao.estornado(pagamento));
+        var valor = request.getValor() != null ? request.getValor() : saldo;
+        if (valor.signum() <= 0 || valor.compareTo(saldo) > 0) {
+            throw new IllegalStateException("O valor do estorno precisa ser de até R$ " + saldo);
+        }
+        if (!request.isDevolvidoPorFora()) {
+            // Em assinaturas, a API do PagBank só aceita o valor integral da fatura
+            if (valor.compareTo(pagamento.getValor()) != 0) {
+                throw new IllegalStateException("O PagBank não estorna parte de uma assinatura pelo sistema. "
+                        + "Devolva por Pix ou pelo app do PagBank e registre como já devolvido");
+            }
+            if (pagamento.getPagbankInvoiceId() == null) {
+                throw new IllegalStateException("Pagamento sem fatura no PagBank: devolva por fora e registre");
+            }
+        }
+        return valor;
     }
 
     @Override
@@ -164,8 +161,8 @@ public class PagamentoServiceImpl implements PagamentoService {
         var nomeResponsavel = igreja != null ? igreja.getNomeResponsavel()
                 : (lead != null ? lead.getNomeResponsavel() : null);
 
-        var estornavel = p.getStatus() == PagamentoStatusEnum.PAID
-                && p.getValorEstornado().compareTo(p.getValor()) < 0;
+        var estornavel = (p.getStatus() == PagamentoStatusEnum.PAID || p.getStatus() == PagamentoStatusEnum.PARTIALLY_REFUNDED)
+                && CalculoDevolucao.estornado(p).compareTo(p.getValor()) < 0;
 
         return PagamentoResponseDto.builder()
                 .id(p.getId())

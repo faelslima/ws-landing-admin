@@ -16,6 +16,9 @@ public interface PagamentoService {
 
     PagamentoResponseDto buscarPorId(UUID id);
 
+    /** Recusa antes de qualquer efeito o estorno que não pode ser feito. */
+    void validarEstorno(RefundRequestDto request);
+
     void estornar(RefundRequestDto request);
 
     void cancelar(UUID pagamentoId, String motivo);
