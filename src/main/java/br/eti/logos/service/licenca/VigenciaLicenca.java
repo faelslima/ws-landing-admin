@@ -32,9 +32,13 @@ public class VigenciaLicenca {
     private final AssinaturaRepository assinaturaRepository;
     private final LicencaRepository licencaRepository;
     private final PagamentoRepository pagamentoRepository;
+    private final AvisoCancelamento avisoCancelamento;
 
-    /** @return {@code true} se a igreja mantém o acesso; {@code false} se quem chamou deve bloqueá-la. */
-    public boolean cancelarRenovacao(Assinatura assinatura, String motivo) {
+    /**
+     * @param avisarCliente {@code false} quando outra operação dará o desfecho (devolução ou bloqueio)
+     * @return {@code true} se a igreja mantém o acesso; {@code false} se quem chamou deve bloqueá-la
+     */
+    public boolean cancelarRenovacao(Assinatura assinatura, String motivo, boolean avisarCliente) {
         var licenca = assinatura.getLicenca();
         var mantemAcesso = periodoPagoEmVigor(assinatura, licenca);
 
@@ -47,6 +51,8 @@ public class VigenciaLicenca {
 
         if (!mantemAcesso) licenca.setStatus(LicencaStatusEnum.CANCELADA);
         if (licenca.getDataCancelamento() == null) {
+            // Só na primeira vez: o aviso do PagBank chega depois do cancelamento feito no painel
+            if (mantemAcesso && avisarCliente) avisoCancelamento.renovacaoCancelada(assinatura, licenca.getDataExpiracao());
             licenca.setDataCancelamento(OffsetDateTime.now());
             licenca.setMotivoCancelamento(motivo);
         }

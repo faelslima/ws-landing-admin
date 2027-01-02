@@ -7,6 +7,7 @@ import br.eti.logos.entity.landing.Licenca;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
+import br.eti.logos.service.licenca.AvisoCancelamento;
 import br.eti.logos.service.licenca.LicencaService;
 import br.eti.logos.service.pagamento.impl.PagamentoServiceImpl;
 import br.eti.logos.service.pagbank.PagBankService;
@@ -34,10 +35,11 @@ class DevolucaoServiceTest {
     private final PagamentoRepository pagamentos = mock(PagamentoRepository.class);
     private final PagBankService pagBank = mock(PagBankService.class);
     private final LicencaService licencas = mock(LicencaService.class);
+    private final AvisoCancelamento aviso = mock(AvisoCancelamento.class);
     private final DevolucaoService service = new DevolucaoService(pagamentos,
             new PagamentoServiceImpl(pagamentos, mock(AssinaturaRepository.class), mock(IgrejaRepository.class),
                     mock(LeadRepository.class), pagBank),
-            licencas, new TransactionTemplate(mock(PlatformTransactionManager.class)));
+            licencas, new TransactionTemplate(mock(PlatformTransactionManager.class)), aviso);
 
     private final Licenca licenca = Licenca.builder().id(UUID.randomUUID()).dataExpiracao(PAGO_EM.plusYears(1)).build();
     private final Pagamento pagamento = Pagamento.builder().id(UUID.randomUUID()).pagbankInvoiceId("INVO_1")
@@ -81,10 +83,11 @@ class DevolucaoServiceTest {
         pagoHa(3);
         service.cancelarComDevolucao(licenca.getId(), pedido("997.00", false));
         var ordem = inOrder(licencas, pagBank);
-        ordem.verify(licencas).cancelar(licenca.getId(), "pedido");
+        ordem.verify(licencas).cancelar(licenca.getId(), "pedido", false);
         ordem.verify(pagBank).estornarFatura("INVO_1", 99700);
         ordem.verify(licencas).encerrarAcesso(licenca.getId(), "pedido");
         assertThat(pagamento.getStatus()).isEqualTo(PagamentoStatusEnum.REFUNDED);
+        verify(aviso).devolucao(pagamento.getAssinatura(), new BigDecimal("997.00"), true, true);
     }
 
     @Test
@@ -96,6 +99,7 @@ class DevolucaoServiceTest {
         assertThat(pagamento.getStatus()).isEqualTo(PagamentoStatusEnum.PAID);
         verify(pagamentos, never()).save(any());
         verify(licencas, never()).encerrarAcesso(any(), any());
+        verifyNoInteractions(aviso);
     }
 
     @Test
@@ -116,6 +120,7 @@ class DevolucaoServiceTest {
         assertThat(pagamento.getStatus()).isEqualTo(PagamentoStatusEnum.PARTIALLY_REFUNDED);
         assertThat(pagamento.getValorEstornado()).isEqualByComparingTo(calculo.getValor());
         verify(licencas).encerrarAcesso(licenca.getId(), "pedido");
+        verify(aviso).devolucao(pagamento.getAssinatura(), calculo.getValor(), false, true);
         verifyNoInteractions(pagBank);
     }
 
@@ -132,6 +137,7 @@ class DevolucaoServiceTest {
         service.estornar(RefundRequestDto.builder().pagamentoId(pagamento.getId()).valor(new BigDecimal("50"))
                 .devolvidoPorFora(true).build());
         assertThat(pagamento.getStatus()).isEqualTo(PagamentoStatusEnum.PARTIALLY_REFUNDED);
+        verify(aviso).devolucao(pagamento.getAssinatura(), new BigDecimal("50"), false, false);
         verifyNoInteractions(licencas, pagBank);
     }
 

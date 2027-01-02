@@ -26,7 +26,7 @@ public interface LicencaService {
 
     void reativar(UUID licencaId);
 
-    void cancelar(UUID licencaId, String motivo);
+    void cancelar(UUID licencaId, String motivo, boolean avisarCliente);
 
     void inativarIgreja(String igrejaId, String motivo);
 

@@ -12,6 +12,7 @@ import br.eti.logos.enums.LicencaStatusEnum;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.email.EmailService;
+import br.eti.logos.service.licenca.AvisoCancelamento;
 import br.eti.logos.service.licenca.VigenciaLicenca;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
@@ -43,10 +44,11 @@ class WebhookProcessorServiceImplTest {
     private final CheckoutRetryService retry = mock(CheckoutRetryService.class);
     private final RabbitTemplate rabbit = mock(RabbitTemplate.class);
     private final PagBankService pagBank = mock(PagBankService.class);
+    private final AvisoCancelamento aviso = mock(AvisoCancelamento.class);
     private final WebhookProcessorServiceImpl service = new WebhookProcessorServiceImpl(
             mock(WebhookEventRepository.class), assinaturas, licencas, pagamentos, mock(LeadRepository.class),
             onboarding, retry, provisionamento, mock(EmailService.class), rabbit, new ObjectMapper(), pagBank,
-            new VigenciaLicenca(assinaturas, licencas, pagamentos), mock(IgrejaRepository.class));
+            new VigenciaLicenca(assinaturas, licencas, pagamentos, aviso), mock(IgrejaRepository.class));
 
     private final Licenca licenca = Licenca.builder().id(UUID.randomUUID()).igrejaId("IGREJA").status(LicencaStatusEnum.ATIVA).build();
     private final Assinatura assinatura = Assinatura.builder().id(UUID.randomUUID()).licenca(licenca)
@@ -122,6 +124,7 @@ class WebhookProcessorServiceImplTest {
         assertThat(assinatura.getStatus()).isEqualTo(AssinaturaStatusEnum.CANCELED);
         assertThat(licenca.getStatus()).isEqualTo(LicencaStatusEnum.ATIVA);
         assertThat(licenca.getDataCancelamento()).isNotNull();
+        verify(aviso, times(1)).renovacaoCancelada(assinatura, licenca.getDataExpiracao());
         verifyNoInteractions(rabbit);
     }
 

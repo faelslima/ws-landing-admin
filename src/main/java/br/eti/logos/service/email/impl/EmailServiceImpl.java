@@ -149,6 +149,31 @@ public class EmailServiceImpl implements EmailService {
     }
 
     @Override
+    public void enviarCancelamento(String to, String nomeResponsavel, String planoNome, String assunto,
+                                   String titulo, String mensagem, String destaque, String despedida) {
+        try {
+            var resource = new ClassPathResource("templates/subscription-canceled.html");
+            var html = new String(resource.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+            if (despedida == null) {
+                html = html.replaceAll("(?s)<!--despedida-->.*<!--/despedida-->", "");
+            }
+
+            html = html.replace("{{titulo}}", escapar(titulo))
+                    .replace("{{despedida}}", escapar(despedida))
+                    .replace("{{mensagem}}", escapar(mensagem))
+                    .replace("{{destaque}}", escapar(destaque))
+                    .replace("{{planoNome}}", escapar(planoNome))
+                    .replace("{{saudacao}}", nomeResponsavel == null || nomeResponsavel.isBlank()
+                            ? "Olá!" : "Olá, " + escapar(nomeResponsavel) + "!");
+
+            send(to, assunto, html);
+        } catch (IOException e) {
+            log.error("Erro ao carregar template de cancelamento: {}", e.getMessage());
+        }
+    }
+
+    @Override
     public void enviarNovoLead(String to, Lead lead) {
         try {
             var resource = new ClassPathResource("templates/new-lead.html");

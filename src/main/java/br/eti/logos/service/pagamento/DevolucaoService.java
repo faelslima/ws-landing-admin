@@ -7,6 +7,7 @@ import br.eti.logos.dto.response.DevolucaoCancelamentoDto;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.PagamentoRepository;
+import br.eti.logos.service.licenca.AvisoCancelamento;
 import br.eti.logos.service.licenca.LicencaService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
@@ -32,6 +33,7 @@ public class DevolucaoService {
     private final PagamentoService pagamentoService;
     private final LicencaService licencaService;
     private final TransactionTemplate transacao;
+    private final AvisoCancelamento avisoCancelamento;
 
     public DevolucaoCancelamentoDto calcular(UUID licencaId) {
         return transacao.execute(s -> ultimoPagamento(licencaId).map(p -> {
@@ -80,9 +82,14 @@ public class DevolucaoService {
 
     private void estornar(UUID licencaId, boolean encerra, RefundRequestDto request) {
         pagamentoService.validarEstorno(request);
-        if (encerra) licencaService.cancelar(licencaId, request.getMotivo());
+        if (encerra) licencaService.cancelar(licencaId, request.getMotivo(), false);
         pagamentoService.estornar(request);
         if (encerra) licencaService.encerrarAcesso(licencaId, request.getMotivo());
+
+        transacao.executeWithoutResult(s -> pagamentoRepository.findById(request.getPagamentoId()).ifPresent(p ->
+                avisoCancelamento.devolucao(p.getAssinatura(),
+                        request.getValor() != null ? request.getValor() : p.getValorEstornado(),
+                        !request.isDevolvidoPorFora(), encerra)));
     }
 
     private Optional<Pagamento> ultimoPagamento(UUID licencaId) {

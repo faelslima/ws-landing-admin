@@ -79,7 +79,7 @@ public class AssinaturaServiceImpl implements AssinaturaService {
         assinaturaRepository.findByPagbankSubscriptionId(pagbankSubscriptionId).ifPresentOrElse(assinatura -> {
             if (statusAssinatura == AssinaturaStatusEnum.CANCELED) {
                 // Sem período pago em vigor, o bloqueio no i12 vem do aviso de cancelamento do PagBank
-                vigenciaLicenca.cancelarRenovacao(assinatura, motivo);
+                vigenciaLicenca.cancelarRenovacao(assinatura, motivo, true);
                 return;
             }
             assinatura.setStatus(statusAssinatura);

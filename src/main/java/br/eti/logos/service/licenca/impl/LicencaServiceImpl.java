@@ -190,25 +190,25 @@ public class LicencaServiceImpl implements LicencaService {
     @Override
     @Transactional
     @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
-    public void cancelar(UUID licencaId, String motivo) {
-        cancelar(findById(licencaId), motivo, false);
+    public void cancelar(UUID licencaId, String motivo, boolean avisarCliente) {
+        cancelar(findById(licencaId), motivo, false, avisarCliente);
     }
 
     @Override
     @Transactional
     @CacheEvict(value = {"licencas", "dashboard", "igrejas"}, allEntries = true)
     public void encerrarAcesso(UUID licencaId, String motivo) {
-        cancelar(findById(licencaId), motivo, true);
+        cancelar(findById(licencaId), motivo, true, false);
     }
 
-    private void cancelar(Licenca licenca, String motivo, boolean bloquearAgora) {
+    private void cancelar(Licenca licenca, String motivo, boolean bloquearAgora, boolean avisarCliente) {
         var assinatura = assinaturaRepository.findByLicencaId(licenca.getId()).orElse(null);
         var mantemAcesso = false;
         if (assinatura != null) {
             if (assinatura.getPagbankSubscriptionId() != null && assinatura.getStatus() != AssinaturaStatusEnum.CANCELED) {
                 pagBankService.cancelarAssinatura(assinatura.getPagbankSubscriptionId());
             }
-            mantemAcesso = vigenciaLicenca.cancelarRenovacao(assinatura, motivo);
+            mantemAcesso = vigenciaLicenca.cancelarRenovacao(assinatura, motivo, avisarCliente);
         }
         if (mantemAcesso && !bloquearAgora) return;
 
@@ -234,7 +234,7 @@ public class LicencaServiceImpl implements LicencaService {
         var licenca = licencaRepository.findByIgrejaId(igrejaId).orElse(null);
         if (licenca != null) {
             // Inativar corta o acesso na hora, mesmo com período pago em vigor
-            cancelar(licenca, motivo, true);
+            cancelar(licenca, motivo, true, false);
         } else {
             // Igreja sem licença: inativa localmente e sinaliza o ws-security
             inativarIgrejaLocal(igrejaId);

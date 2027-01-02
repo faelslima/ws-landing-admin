@@ -63,7 +63,7 @@ public class AdminLicencaApi {
     @PutMapping("/{id}/cancelar")
 
     public ResponseEntity<Void> cancelar(@PathVariable UUID id, @RequestBody Map<String, String> body) {
-        licencaService.cancelar(id, body.get("motivo"));
+        licencaService.cancelar(id, body.get("motivo"), true);
         return ResponseEntity.ok().build();
     }
 

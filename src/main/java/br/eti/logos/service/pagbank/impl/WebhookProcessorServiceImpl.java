@@ -308,7 +308,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var subscriptionId = resource.path("id").asText();
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
             if (!confirmaSituacao(subscriptionId, "CANCELED", "EXPIRED")) return;
-            if (vigenciaLicenca.cancelarRenovacao(assinatura, "Assinatura cancelada no PagBank")) return;
+            if (vigenciaLicenca.cancelarRenovacao(assinatura, "Assinatura cancelada no PagBank", true)) return;
 
             var licenca = assinatura.getLicenca();
 

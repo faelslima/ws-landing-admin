@@ -14,5 +14,9 @@ public interface EmailService {
 
     void enviarReativacao(String to, String nomeResponsavel, String planoNome, String lang);
 
+    /** @param despedida {@code null} quando a assinatura continua (devolução avulsa) */
+    void enviarCancelamento(String to, String nomeResponsavel, String planoNome, String assunto,
+                            String titulo, String mensagem, String destaque, String despedida);
+
     void enviarNovoLead(String to, Lead lead);
 }
