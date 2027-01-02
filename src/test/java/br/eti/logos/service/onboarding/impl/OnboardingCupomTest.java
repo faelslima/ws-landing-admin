@@ -5,19 +5,21 @@ import br.eti.logos.dto.pagbank.InvoicesListDto;
 import br.eti.logos.dto.pagbank.PagBankSubscriptionDto;
 import br.eti.logos.dto.request.CheckoutRequestDto;
 import br.eti.logos.dto.response.CheckoutResultadoDto;
+import br.eti.logos.entity.landing.Lead;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.entity.landing.Plano;
 import br.eti.logos.enums.CupomErroEnum;
+import br.eti.logos.enums.LeadStatusEnum;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
+import br.eti.logos.service.onboarding.ProvisionamentoService;
 import br.eti.logos.service.pagbank.PagBankService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -40,7 +42,7 @@ class OnboardingCupomTest {
     private final OnboardingServiceImpl service = new OnboardingServiceImpl(leads, planos,
             mock(LicencaRepository.class), mock(AssinaturaRepository.class), pagamentos,
             mock(IgrejaRepository.class), pagBank, cupons,
-            retry, mock(RabbitTemplate.class));
+            retry, mock(ProvisionamentoService.class));
     private final UUID planoId = UUID.randomUUID();
 
     @BeforeEach
@@ -97,6 +99,14 @@ class OnboardingCupomTest {
     void semFaturaAindaOPedidoFicaProcessando() {
         assertThat(service.iniciarCheckout(pedido(null)).status()).isEqualTo(CheckoutResultadoDto.Status.PROCESSANDO);
         verifyNoInteractions(retry);
+    }
+
+    @Test
+    void segundaIgrejaDoMesmoEmailGanhaContatoProprio() {
+        when(leads.findTopByEmailOrderByCriadoEmDesc("joao@example.com")).thenReturn(Optional.of(
+                Lead.builder().nomeIgreja("Primeira").status(LeadStatusEnum.CONVERTIDO).build()));
+        service.iniciarCheckout(pedido(null));
+        verify(leads).saveAndFlush(argThat(l -> "Igreja".equals(l.getNomeIgreja()) && l.getStatus() == LeadStatusEnum.QUALIFICADO));
     }
 
     private static InvoicesListDto fatura(String status) {

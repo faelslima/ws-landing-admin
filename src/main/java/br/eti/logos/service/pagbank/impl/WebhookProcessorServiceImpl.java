@@ -16,6 +16,7 @@ import br.eti.logos.repository.*;
 import br.eti.logos.service.email.EmailService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
+import br.eti.logos.service.onboarding.ProvisionamentoService;
 import br.eti.logos.service.pagbank.WebhookProcessorService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -45,6 +46,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
     private final LeadRepository leadRepository;
     private final OnboardingService onboardingService;
     private final CheckoutRetryService checkoutRetryService;
+    private final ProvisionamentoService provisionamentoService;
     private final EmailService emailService;
     private final RabbitTemplate rabbitTemplate;
     private final ObjectMapper objectMapper;
@@ -214,7 +216,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
                 log.info("Pagamento confirmado no PagBank (status anterior={}), iniciando onboarding: {}", statusAtual, subscriptionId);
                 registrarFaturasPagas(assinatura);
                 // Nova tentativa de igreja que já usava o sistema: não há o que provisionar, só religar
-                var religar = aguardandoPagamento && igrejaJaProvisionada(assinatura);
+                var religar = aguardandoPagamento && provisionamentoService.jaProvisionada(assinatura.getLicenca().getIgrejaId());
                 onboardingService.processarPagamentoConfirmado(subscriptionId);
                 if (religar) publicarReativacao(assinatura.getLicenca());
             } else {
@@ -226,13 +228,6 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         if ("OVERDUE".equalsIgnoreCase(status) && aguardandoPagamento) {
             registrarRecusaInicial(assinatura);
         }
-    }
-
-    private boolean igrejaJaProvisionada(Assinatura assinatura) {
-        return leadRepository.findTopByEmailOrderByCriadoEmDesc(assinatura.getEmailCliente())
-                .filter(lead -> lead.getStatus() == LeadStatusEnum.CONVERTIDO)
-                .filter(lead -> assinatura.getLicenca().getIgrejaId().equals(lead.getIgrejaIdConvertida()))
-                .isPresent();
     }
 
     private void registrarFaturasPagas(Assinatura assinatura) {

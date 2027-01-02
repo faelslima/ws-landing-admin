@@ -4,7 +4,6 @@ import br.eti.logos.dto.response.CheckoutResultadoDto;
 import br.eti.logos.core.util.MoneyUtil;
 import br.eti.logos.dto.pagbank.*;
 import br.eti.logos.dto.saga.LicenseReactivationEvent;
-import br.eti.logos.dto.saga.OnboardingProvisioningEvent;
 import br.eti.logos.dto.request.CheckoutRetryRequestDto;
 import br.eti.logos.dto.response.CheckoutRetryInfoDto;
 import br.eti.logos.entity.landing.*;
@@ -13,6 +12,7 @@ import br.eti.logos.repository.*;
 import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.email.EmailService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
+import br.eti.logos.service.onboarding.ProvisionamentoService;
 import br.eti.logos.service.pagbank.PagBankService;
 import br.eti.logos.service.plano.PlanoService;
 import lombok.RequiredArgsConstructor;
@@ -48,12 +48,10 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
     private final PlanoService planoService;
     private final RabbitTemplate rabbitTemplate;
     private final EmailService emailService;
+    private final ProvisionamentoService provisionamentoService;
 
     @Value("${rabbitmq.landing.exchange}")
     private String exchange;
-
-    @Value("${rabbitmq.landing.saga.provisioning.routing.key}")
-    private String sagaProvisioningRoutingKey;
 
     @Value("${rabbitmq.landing.saga.license.reactivation.routing.key}")
     private String sagaLicenseReactivationRoutingKey;
@@ -359,51 +357,24 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
         licenca.setStatus(LicencaStatusEnum.ATIVA);
         licencaRepository.save(licenca);
 
-        if (lead == null) return;
-
-        if (lead.getStatus() == LeadStatusEnum.CONVERTIDO) {
-            // Igreja já existe no ws-security — apenas reativa
-            publicarReativacao(licenca);
-            log.info("Reativação publicada via retry: igrejaId={}", licenca.getIgrejaId());
-            try {
-                emailService.enviarReativacao(
-                        lead.getEmail(),
-                        lead.getNomeResponsavel(),
-                        licenca.getPlano() != null ? licenca.getPlano().getNome() : "",
-                        "pt"
-                );
-            } catch (Exception e) {
-                log.warn("Falha ao enviar email de reativação para {}: {}", lead.getEmail(), e.getMessage());
-            }
-        } else {
-            lead.setStatus(LeadStatusEnum.CONVERTIDO);
-            lead.setIgrejaIdConvertida(licenca.getIgrejaId());
-            lead.setDataConversao(OffsetDateTime.now());
-            leadRepository.save(lead);
-            publicarProvisionamento(licenca, lead);
-            log.info("Onboarding disparado via retry: lead={} igrejaId={}", lead.getEmail(), licenca.getIgrejaId());
+        if (provisionamentoService.provisionar(licenca, assinatura.getEmailCliente())) {
+            log.info("Onboarding disparado via retry: igrejaId={}", licenca.getIgrejaId());
+            return;
         }
-    }
 
-    private void publicarProvisionamento(Licenca licenca, br.eti.logos.entity.landing.Lead lead) {
+        // Igreja já existe no ws-security — apenas reativa
+        publicarReativacao(licenca);
+        log.info("Reativação publicada via retry: igrejaId={}", licenca.getIgrejaId());
+        if (lead == null) return;
         try {
-            var plano = licenca.getPlano();
-            var event = OnboardingProvisioningEvent.builder()
-                    .igrejaId(licenca.getIgrejaId())
-                    .razaoSocial(lead.getNomeIgreja())
-                    .nomeFantasia(lead.getNomeIgreja())
-                    .cnpj(lead.getCnpj())
-                    .email(lead.getEmail())
-                    .telefone(lead.getTelefone())
-                    .nomeResponsavel(lead.getNomeResponsavel())
-                    .planoNome(plano != null ? plano.getNome() : null)
-                    .licencaId(licenca.getId() != null ? licenca.getId().toString() : null)
-                    .limiteUsuarios(plano != null ? plano.getLimiteUsuarios() : null)
-                    .lang("pt")
-                    .build();
-            rabbitTemplate.convertAndSend(exchange, sagaProvisioningRoutingKey, event);
+            emailService.enviarReativacao(
+                    lead.getEmail(),
+                    lead.getNomeResponsavel(),
+                    licenca.getPlano() != null ? licenca.getPlano().getNome() : "",
+                    "pt"
+            );
         } catch (Exception e) {
-            log.error("Falha ao publicar provisionamento no retry: igrejaId={}", licenca.getIgrejaId());
+            log.warn("Falha ao enviar email de reativação para {}: {}", lead.getEmail(), e.getMessage());
         }
     }
 

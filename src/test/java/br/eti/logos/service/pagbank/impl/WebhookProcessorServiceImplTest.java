@@ -5,17 +5,16 @@ import br.eti.logos.dto.pagbank.PagBankSubscriptionResponseDto;
 import br.eti.logos.dto.saga.LicenseReactivationEvent;
 import br.eti.logos.dto.saga.LicenseSuspensionEvent;
 import br.eti.logos.entity.landing.Assinatura;
-import br.eti.logos.entity.landing.Lead;
 import br.eti.logos.entity.landing.Licenca;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.enums.AssinaturaStatusEnum;
-import br.eti.logos.enums.LeadStatusEnum;
 import br.eti.logos.enums.LicencaStatusEnum;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.email.EmailService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
+import br.eti.logos.service.onboarding.ProvisionamentoService;
 import br.eti.logos.service.pagbank.PagBankService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,14 +36,14 @@ class WebhookProcessorServiceImplTest {
     private final AssinaturaRepository assinaturas = mock(AssinaturaRepository.class);
     private final LicencaRepository licencas = mock(LicencaRepository.class);
     private final PagamentoRepository pagamentos = mock(PagamentoRepository.class);
-    private final LeadRepository leads = mock(LeadRepository.class);
+    private final ProvisionamentoService provisionamento = mock(ProvisionamentoService.class);
     private final OnboardingService onboarding = mock(OnboardingService.class);
     private final CheckoutRetryService retry = mock(CheckoutRetryService.class);
     private final RabbitTemplate rabbit = mock(RabbitTemplate.class);
     private final PagBankService pagBank = mock(PagBankService.class);
     private final WebhookProcessorServiceImpl service = new WebhookProcessorServiceImpl(
-            mock(WebhookEventRepository.class), assinaturas, licencas, pagamentos, leads,
-            onboarding, retry, mock(EmailService.class), rabbit, new ObjectMapper(), pagBank);
+            mock(WebhookEventRepository.class), assinaturas, licencas, pagamentos, mock(LeadRepository.class),
+            onboarding, retry, provisionamento, mock(EmailService.class), rabbit, new ObjectMapper(), pagBank);
 
     private final Licenca licenca = Licenca.builder().id(UUID.randomUUID()).igrejaId("IGREJA").status(LicencaStatusEnum.ATIVA).build();
     private final Assinatura assinatura = Assinatura.builder().id(UUID.randomUUID()).licenca(licenca)
@@ -178,8 +177,7 @@ class WebhookProcessorServiceImplTest {
     @Test
     void conferenciaReligaIgrejaQueJaUsavaOSistema() {
         noPagBank("ACTIVE");
-        when(leads.findTopByEmailOrderByCriadoEmDesc("a@example.com")).thenReturn(Optional.of(
-                Lead.builder().status(LeadStatusEnum.CONVERTIDO).igrejaIdConvertida("IGREJA").build()));
+        when(provisionamento.jaProvisionada("IGREJA")).thenReturn(true);
         service.conferirPagamentoPendente("SUBS_1");
         verify(rabbit).convertAndSend(any(), any(), any(LicenseReactivationEvent.class));
     }

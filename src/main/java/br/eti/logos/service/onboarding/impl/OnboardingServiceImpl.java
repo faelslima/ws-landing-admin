@@ -6,7 +6,6 @@ import br.eti.logos.dto.pagbank.*;
 import br.eti.logos.dto.request.CheckoutRequestDto;
 import br.eti.logos.dto.request.LeadRequestDto;
 import br.eti.logos.dto.response.CheckoutResultadoDto;
-import br.eti.logos.dto.saga.OnboardingProvisioningEvent;
 import br.eti.logos.entity.igreja.Igreja;
 import br.eti.logos.entity.landing.*;
 import br.eti.logos.enums.*;
@@ -15,10 +14,9 @@ import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.pagbank.PagBankService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
+import br.eti.logos.service.onboarding.ProvisionamentoService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Caching;
 import org.springframework.stereotype.Service;
@@ -42,13 +40,7 @@ public class OnboardingServiceImpl implements OnboardingService {
     private final PagBankService pagBankService;
     private final CupomService cupomService;
     private final CheckoutRetryService checkoutRetryService;
-    private final RabbitTemplate rabbitTemplate;
-
-    @Value("${rabbitmq.landing.exchange}")
-    private String exchange;
-
-    @Value("${rabbitmq.landing.saga.provisioning.routing.key}")
-    private String sagaProvisioningRoutingKey;
+    private final ProvisionamentoService provisionamentoService;
 
     @Override
     @Transactional
@@ -94,7 +86,9 @@ public class OnboardingServiceImpl implements OnboardingService {
 
         // Upsert de lead: cria NOVO se não existe, promove para QUALIFICADO se já existe
         var cnpjStripped = CnpjValidator.strip(request.getCnpj());
+        // Contato já convertido é de outra igreja do mesmo responsável: esta contratação ganha o seu
         var lead = leadRepository.findTopByEmailOrderByCriadoEmDesc(request.getEmail())
+                .filter(l -> l.getStatus() != LeadStatusEnum.CONVERTIDO)
                 .orElseGet(() -> Lead.builder()
                         .nomeIgreja(request.getNomeIgreja())
                         .nomeResponsavel(request.getNomeResponsavel())
@@ -176,7 +170,7 @@ public class OnboardingServiceImpl implements OnboardingService {
         var situacao = registrarPagamentoInicial(assinatura, pagbankResponse.getId(), plano.getValorAnual());
 
         if (situacao == PagamentoStatusEnum.PAID) {
-            ativarAssinaturaEDispararOnboarding(assinatura, licenca, lead);
+            ativarAssinaturaEDispararOnboarding(assinatura, licenca);
         }
 
         log.info("Checkout criado. subscription={} igrejaId={}", pagbankResponse.getId(), igrejaId);
@@ -188,20 +182,15 @@ public class OnboardingServiceImpl implements OnboardingService {
         };
     }
 
-    private void ativarAssinaturaEDispararOnboarding(Assinatura assinatura, Licenca licenca, Lead lead) {
+    private void ativarAssinaturaEDispararOnboarding(Assinatura assinatura, Licenca licenca) {
         assinatura.setStatus(AssinaturaStatusEnum.ACTIVE);
         assinaturaRepository.save(assinatura);
 
         licenca.setStatus(LicencaStatusEnum.ATIVA);
         licencaRepository.save(licenca);
 
-        if (lead.getStatus() != LeadStatusEnum.CONVERTIDO) {
-            lead.setStatus(LeadStatusEnum.CONVERTIDO);
-            lead.setIgrejaIdConvertida(licenca.getIgrejaId());
-            lead.setDataConversao(OffsetDateTime.now());
-            leadRepository.save(lead);
-            publicarProvisionamento(licenca, lead);
-            log.info("Onboarding disparado no checkout: lead={} igrejaId={}", lead.getEmail(), licenca.getIgrejaId());
+        if (provisionamentoService.provisionar(licenca, assinatura.getEmailCliente())) {
+            log.info("Onboarding disparado: igrejaId={}", licenca.getIgrejaId());
         }
     }
 
@@ -287,23 +276,7 @@ public class OnboardingServiceImpl implements OnboardingService {
         var assinatura = assinaturaRepository.findByPagbankSubscriptionId(pagbankSubscriptionId)
                 .orElseThrow(() -> new IllegalArgumentException("Assinatura não encontrada: " + pagbankSubscriptionId));
 
-        assinatura.setStatus(AssinaturaStatusEnum.ACTIVE);
-        assinaturaRepository.save(assinatura);
-
-        var licenca = assinatura.getLicenca();
-        licenca.setStatus(LicencaStatusEnum.ATIVA);
-        licencaRepository.save(licenca);
-
-        leadRepository.findTopByEmailOrderByCriadoEmDesc(assinatura.getEmailCliente())
-                .filter(l -> l.getStatus() != LeadStatusEnum.CONVERTIDO)
-                .ifPresent(lead -> {
-                    lead.setStatus(LeadStatusEnum.CONVERTIDO);
-                    lead.setIgrejaIdConvertida(licenca.getIgrejaId());
-                    lead.setDataConversao(OffsetDateTime.now());
-                    leadRepository.save(lead);
-                    publicarProvisionamento(licenca, lead);
-                    log.info("Onboarding concluído para lead: {} igrejaId: {}", lead.getEmail(), licenca.getIgrejaId());
-                });
+        ativarAssinaturaEDispararOnboarding(assinatura, assinatura.getLicenca());
     }
 
     private PagBankCustomerDto resolverCustomer(CheckoutRequestDto request, String telefoneDigits) {
@@ -360,26 +333,4 @@ public class OnboardingServiceImpl implements OnboardingService {
                 .build();
     }
 
-    private void publicarProvisionamento(Licenca licenca, Lead lead) {
-        try {
-            var plano = licenca.getPlano();
-            var event = OnboardingProvisioningEvent.builder()
-                    .igrejaId(licenca.getIgrejaId())
-                    .razaoSocial(lead.getNomeIgreja())
-                    .nomeFantasia(lead.getNomeIgreja())
-                    .cnpj(lead.getCnpj())
-                    .email(lead.getEmail())
-                    .telefone(lead.getTelefone())
-                    .nomeResponsavel(lead.getNomeResponsavel())
-                    .planoNome(plano != null ? plano.getNome() : null)
-                    .licencaId(licenca.getId() != null ? licenca.getId().toString() : null)
-                    .limiteUsuarios(plano != null ? plano.getLimiteUsuarios() : null)
-                    .lang("pt")
-                    .build();
-            rabbitTemplate.convertAndSend(exchange, sagaProvisioningRoutingKey, event);
-            log.info("Evento de provisionamento publicado: igrejaId={} email={}", licenca.getIgrejaId(), lead.getEmail());
-        } catch (Exception e) {
-            log.error("Falha ao publicar provisionamento para igrejaId={}: {}", licenca.getIgrejaId(), e.getMessage());
-        }
-    }
 }
