@@ -1,5 +1,6 @@
 package br.eti.logos.service.onboarding.impl;
 
+import br.eti.logos.dto.response.CheckoutResultadoDto;
 import br.eti.logos.core.util.MoneyUtil;
 import br.eti.logos.dto.pagbank.*;
 import br.eti.logos.dto.saga.LicenseReactivationEvent;
@@ -22,6 +23,8 @@ import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Caching;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.security.SecureRandom;
 import java.time.OffsetDateTime;
@@ -54,6 +57,9 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
 
     @Value("${rabbitmq.landing.saga.license.reactivation.routing.key}")
     private String sagaLicenseReactivationRoutingKey;
+
+    @Value("${app.landing.url:https://site.i12.app.br}")
+    private String landingUrl;
 
     private static final int TOKEN_EXPIRY_DAYS = 7;
 
@@ -109,7 +115,7 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
         @CacheEvict(value = "licencas", allEntries = true),
         @CacheEvict(value = "dashboard", allEntries = true)
     })
-    public void executarRetry(String token, CheckoutRetryRequestDto request) {
+    public CheckoutResultadoDto executarRetry(String token, CheckoutRetryRequestDto request) {
         var retryToken = resolverTokenValido(token);
         var assinaturaAntiga = retryToken.getAssinatura();
         var licencaAntiga = assinaturaAntiga.getLicenca();
@@ -190,7 +196,7 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 .build();
         assinaturaRepository.saveAndFlush(novaAssinatura);
 
-        registrarPagamentoInicial(novaAssinatura, pagbankResponse.getId(), plano);
+        var situacao = registrarPagamentoInicial(novaAssinatura, pagbankResponse.getId(), plano);
 
         // Marca o token como usado
         retryToken.setUsado(true);
@@ -198,6 +204,46 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
         checkoutRetryTokenRepository.save(retryToken);
 
         log.info("Retry de checkout concluído: novaSubscription={} igrejaId={}", pagbankResponse.getId(), novaLicenca.getIgrejaId());
+        return switch (situacao) {
+            case PAID -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.APROVADO, null);
+            case DECLINED -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.RECUSADO, registrarRecusa(novaAssinatura));
+            default -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.PROCESSANDO, null);
+        };
+    }
+
+    @Override
+    public String registrarRecusa(Assinatura assinatura) {
+        assinatura.setStatus(AssinaturaStatusEnum.OVERDUE);
+        assinaturaRepository.save(assinatura);
+
+        var token = gerarTokenParaAssinatura(assinatura);
+        var email = assinatura.getEmailCliente();
+        var nome = leadRepository.findTopByEmailOrderByCriadoEmDesc(email).map(Lead::getNomeResponsavel).orElse("");
+        var plano = assinatura.getLicenca().getPlano().getNome();
+        // TODO: persistir lang no Lead para enviar email no idioma do usuário
+        aposGravar(() -> emailService.enviarFalhaPagamento(email, nome, plano, landingUrl + "/#/retry/" + token, "pt"));
+        return token;
+    }
+
+    /** O link só vale depois do commit; fora da requisição, o e-mail não atrasa a resposta ao cliente. */
+    private static void aposGravar(Runnable envio) {
+        Runnable emSegundoPlano = () -> Thread.ofVirtual().name("email-recusa").start(() -> {
+            try {
+                envio.run();
+            } catch (Exception e) {
+                log.error("Falha ao enviar e-mail de pagamento recusado", e);
+            }
+        });
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            emSegundoPlano.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                emSegundoPlano.run();
+            }
+        });
     }
 
     private CheckoutRetryToken resolverTokenValido(String token) {
@@ -261,17 +307,16 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 .build();
     }
 
-    private void registrarPagamentoInicial(Assinatura assinatura, String subscriptionId, br.eti.logos.entity.landing.Plano plano) {
+    private PagamentoStatusEnum registrarPagamentoInicial(Assinatura assinatura, String subscriptionId, br.eti.logos.entity.landing.Plano plano) {
         try {
             var invoicesDto = pagBankService.listarFaturasAdmin(subscriptionId);
             var invoices = invoicesDto != null ? invoicesDto.getInvoices() : null;
             if (invoices == null || invoices.isEmpty()) {
                 log.warn("Nenhuma invoice encontrada logo após retry da subscription: {}", subscriptionId);
-                return;
+                return PagamentoStatusEnum.PENDING;
             }
 
             var invoice = invoices.get(0);
-            if (pagamentoRepository.findByPagbankInvoiceId(invoice.getId()).isPresent()) return;
 
             var statusInvoice = invoice.getStatus() != null ? invoice.getStatus().toUpperCase() : "";
             var statusPagamento = switch (statusInvoice) {
@@ -279,6 +324,8 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 case "OVERDUE", "UNPAID" -> PagamentoStatusEnum.DECLINED;
                 default -> PagamentoStatusEnum.PENDING;
             };
+
+            if (pagamentoRepository.findByPagbankInvoiceId(invoice.getId()).isPresent()) return statusPagamento;
 
             // Fatura zerada é válida (cupom de 100%): só usa o valor do plano se o PagBank não informar
             var valor = invoice.getAmount() != null && invoice.getAmount().getValue() != null
@@ -298,8 +345,10 @@ public class CheckoutRetryServiceImpl implements CheckoutRetryService {
                 ativarAssinaturaEDispararOnboarding(assinatura, assinatura.getLicenca(),
                         leadRepository.findTopByEmailOrderByCriadoEmDesc(assinatura.getEmailCliente()).orElse(null));
             }
+            return statusPagamento;
         } catch (Exception e) {
             log.error("Falha ao registrar pagamento inicial do retry {}: {}", subscriptionId, e.getMessage());
+            return PagamentoStatusEnum.PENDING;
         }
     }
 

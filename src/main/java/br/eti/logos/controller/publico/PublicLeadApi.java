@@ -3,8 +3,10 @@ package br.eti.logos.controller.publico;
 import br.eti.logos.dto.request.CheckoutRequestDto;
 import br.eti.logos.dto.request.CheckoutRetryRequestDto;
 import br.eti.logos.dto.request.LeadRequestDto;
+import br.eti.logos.dto.response.CheckoutResultadoDto;
 import br.eti.logos.dto.response.CheckoutRetryInfoDto;
 import br.eti.logos.dto.response.PlanoResponseDto;
+import br.eti.logos.service.lead.LeadNotificacaoService;
 import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
 import br.eti.logos.service.plano.PlanoService;
@@ -23,10 +25,12 @@ public class PublicLeadApi {
     private final OnboardingService onboardingService;
     private final PlanoService planoService;
     private final CheckoutRetryService checkoutRetryService;
+    private final LeadNotificacaoService leadNotificacaoService;
 
     @PostMapping("/leads")
     public ResponseEntity<Void> registrarLead(@RequestBody @Valid LeadRequestDto request) {
-        onboardingService.registrarLead(request);
+        var lead = onboardingService.registrarLead(request);
+        leadNotificacaoService.avisarNovoLead(lead);
         return ResponseEntity.ok().build();
     }
 
@@ -36,9 +40,8 @@ public class PublicLeadApi {
     }
 
     @PostMapping("/checkout")
-    public ResponseEntity<Void> checkout(@RequestBody @Valid CheckoutRequestDto request) {
-        onboardingService.iniciarCheckout(request);
-        return ResponseEntity.noContent().build();
+    public ResponseEntity<CheckoutResultadoDto> checkout(@RequestBody @Valid CheckoutRequestDto request) {
+        return ResponseEntity.ok(onboardingService.iniciarCheckout(request));
     }
 
     @GetMapping("/checkout/retry/{token}")
@@ -47,10 +50,9 @@ public class PublicLeadApi {
     }
 
     @PostMapping("/checkout/retry/{token}")
-    public ResponseEntity<Void> executarRetry(
+    public ResponseEntity<CheckoutResultadoDto> executarRetry(
             @PathVariable String token,
             @RequestBody @Valid CheckoutRetryRequestDto request) {
-        checkoutRetryService.executarRetry(token, request);
-        return ResponseEntity.noContent().build();
+        return ResponseEntity.ok(checkoutRetryService.executarRetry(token, request));
     }
 }

@@ -2,8 +2,11 @@ package br.eti.logos.service.pagbank.impl;
 
 import br.eti.logos.core.util.MoneyUtil;
 import br.eti.logos.dto.pagbank.InvoicesListDto;
+import br.eti.logos.dto.pagbank.PagBankSubscriptionResponseDto;
 import br.eti.logos.dto.saga.LicenseReactivationEvent;
 import br.eti.logos.dto.saga.LicenseSuspensionEvent;
+import br.eti.logos.entity.landing.Assinatura;
+import br.eti.logos.entity.landing.Licenca;
 import br.eti.logos.entity.landing.Pagamento;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Caching;
@@ -24,7 +27,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Optional;
 
 @Slf4j
 @Service
@@ -55,7 +62,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
     @Value("${rabbitmq.landing.saga.license.reactivation.routing.key}")
     private String sagaLicenseReactivationRoutingKey;
 
-    @Value("${app.landing.url:https://i12.logos.br}")
+    @Value("${app.landing.url:https://site.i12.app.br}")
     private String landingUrl;
 
     @Override
@@ -136,112 +143,164 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         }
     }
 
+    // Os avisos do PagBank chegam sem prova de origem: o conteúdo serve só para saber o que consultar.
+    // Liberar, bloquear ou registrar valor depende sempre do que a API do PagBank responder.
+    private PagBankSubscriptionResponseDto consultarNoPagBank(String subscriptionId) {
+        var resposta = pagBankService.buscarAssinaturaPorId(subscriptionId);
+        if (resposta == null || resposta.getStatus() == null) {
+            throw new IllegalStateException("PagBank não informou a situação da assinatura " + subscriptionId);
+        }
+        return resposta;
+    }
+
+    private Optional<InvoicesListDto.InvoiceDetail> consultarFatura(String subscriptionId, String invoiceId) {
+        var resposta = pagBankService.listarFaturasAdmin(subscriptionId);
+        if (resposta == null || resposta.getInvoices() == null) return Optional.empty();
+        return resposta.getInvoices().stream().filter(f -> invoiceId.equals(f.getId())).findFirst();
+    }
+
+    private boolean confirmaSituacao(String subscriptionId, String... esperadas) {
+        var real = consultarNoPagBank(subscriptionId).getStatus();
+        if (Arrays.stream(esperadas).anyMatch(real::equalsIgnoreCase)) return true;
+        log.warn("Aviso ignorado: subscription {} está {} no PagBank, não {}", subscriptionId, real, String.join("/", esperadas));
+        return false;
+    }
+
+    /** Numa nova tentativa, a licença antiga e a nova são da mesma igreja: encerrar a antiga não bloqueia a igreja. */
+    private boolean igrejaTemOutraLicenca(Licenca licenca) {
+        return licencaRepository.existsByIgrejaIdAndIdNotAndStatusIn(licenca.getIgrejaId(), licenca.getId(),
+                List.of(LicencaStatusEnum.ATIVA, LicencaStatusEnum.TRIAL));
+    }
+
+    private static BigDecimal valorDaFatura(InvoicesListDto.InvoiceDetail fatura) {
+        var centavos = fatura.getAmount() != null ? fatura.getAmount().getValue() : null;
+        return MoneyUtil.centavosParaReais(centavos != null ? centavos : 0);
+    }
+
     private void processarSubscriptionActivated(JsonNode json) {
         var resource = json.has("resource") ? json.path("resource") : json;
         var subscriptionId = resource.path("id").asText();
-        var status = resource.path("status").asText();
+
+        // Pode não existir ainda: o PagBank avisa antes de o checkout gravar. Nesse caso o próprio checkout
+        // lê a fatura e, se ela ainda não tiver resposta, o AssinaturaScheduler confere depois.
+        assinaturaRepository.travarPorSubscriptionId(subscriptionId).ifPresentOrElse(
+                this::conferirPagamentoInicial,
+                () -> log.info("Aviso da subscription {} sem assinatura gravada — tratado pelo checkout", subscriptionId));
+    }
+
+    @Override
+    @Transactional
+    @Caching(evict = {
+        @CacheEvict(value = "leads", allEntries = true),
+        @CacheEvict(value = "licencas", allEntries = true),
+        @CacheEvict(value = "dashboard", allEntries = true)
+    })
+    public void conferirPagamentoPendente(String subscriptionId) {
+        // Com o registro travado, confere de novo: o webhook pode ter resolvido neste meio-tempo
+        assinaturaRepository.travarPorSubscriptionId(subscriptionId)
+                .filter(assinatura -> assinatura.getStatus() == AssinaturaStatusEnum.PENDING)
+                .ifPresent(this::conferirPagamentoInicial);
+    }
+
+    private void conferirPagamentoInicial(Assinatura assinatura) {
+        var subscriptionId = assinatura.getPagbankSubscriptionId();
+        var status = consultarNoPagBank(subscriptionId).getStatus();
+        var statusAtual = assinatura.getStatus();
+        var aguardandoPagamento = statusAtual == AssinaturaStatusEnum.PENDING || statusAtual == AssinaturaStatusEnum.TRIAL;
 
         if ("ACTIVE".equalsIgnoreCase(status)) {
-            // Verifica se a assinatura já existe (pode não existir por race condition com o checkout)
-            var assinatura = assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).orElse(null);
-            if (assinatura == null) {
-                log.info("Webhook SUBSCRIPTION_INITIAL/ACTIVE para {} chegou antes do checkout salvar — onboarding já será disparado pelo checkout", subscriptionId);
-                return;
-            }
-            // Dispara onboarding se o checkout ainda não ativou (PENDING/TRIAL) ou se
-            // um webhook anterior de falha já marcou como OVERDUE antes de o pagamento ser confirmado
-            var statusAtual = assinatura.getStatus();
-            if (statusAtual == AssinaturaStatusEnum.PENDING
-                    || statusAtual == AssinaturaStatusEnum.TRIAL
-                    || statusAtual == AssinaturaStatusEnum.OVERDUE) {
-                log.info("Subscription ativada via webhook (status anterior={}), iniciando onboarding: {}", statusAtual, subscriptionId);
+            // OVERDUE: uma recusa anterior pode ter sido registrada antes de o pagamento ser confirmado
+            if (aguardandoPagamento || statusAtual == AssinaturaStatusEnum.OVERDUE) {
+                log.info("Pagamento confirmado no PagBank (status anterior={}), iniciando onboarding: {}", statusAtual, subscriptionId);
+                registrarFaturasPagas(assinatura);
+                // Nova tentativa de igreja que já usava o sistema: não há o que provisionar, só religar
+                var religar = aguardandoPagamento && igrejaJaProvisionada(assinatura);
                 onboardingService.processarPagamentoConfirmado(subscriptionId);
+                if (religar) publicarReativacao(assinatura.getLicenca());
             } else {
                 log.info("Subscription {} já está com status={}, onboarding já foi disparado", subscriptionId, statusAtual);
             }
             return;
         }
 
-        // Pagamento negado no checkout: atualiza o registro usando current_invoice embutido no evento
-        log.info("Subscription {} com status={} — atualizando pagamento via current_invoice", subscriptionId, status);
-
-        // Captura status antes de persistir para decidir notificação
-        var assinatura = assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).orElse(null);
-        var eraFalhaPagamentoInicial = assinatura != null
-                && "OVERDUE".equalsIgnoreCase(status)
-                && (assinatura.getStatus() == AssinaturaStatusEnum.PENDING
-                        || assinatura.getStatus() == AssinaturaStatusEnum.TRIAL);
-
-        var currentInvoice = resource.path("current_invoice");
-        if (!currentInvoice.isMissingNode()) {
-            atualizarPagamentoDaInvoiceEmbutida(subscriptionId, currentInvoice);
-        }
-
-        if (eraFalhaPagamentoInicial) {
-            // Recarrega para ter a entidade com o estado persistido (status já OVERDUE)
-            assinaturaRepository.findByPagbankSubscriptionId(subscriptionId)
-                    .ifPresent(this::notificarFalhaPagamentoInicial);
+        if ("OVERDUE".equalsIgnoreCase(status) && aguardandoPagamento) {
+            registrarRecusaInicial(assinatura);
         }
     }
 
-    private void atualizarPagamentoDaInvoiceEmbutida(String subscriptionId, JsonNode invoiceNode) {
-        var invoiceId = invoiceNode.path("id").asText();
-        var invoiceStatus = invoiceNode.path("status").asText();
-        if (invoiceId.isBlank()) return;
+    private boolean igrejaJaProvisionada(Assinatura assinatura) {
+        return leadRepository.findTopByEmailOrderByCriadoEmDesc(assinatura.getEmailCliente())
+                .filter(lead -> lead.getStatus() == LeadStatusEnum.CONVERTIDO)
+                .filter(lead -> assinatura.getLicenca().getIgrejaId().equals(lead.getIgrejaIdConvertida()))
+                .isPresent();
+    }
 
-        var assinatura = assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).orElse(null);
-        if (assinatura == null) {
-            log.warn("Assinatura não encontrada ao atualizar pagamento da invoice embutida: {}", subscriptionId);
-            return;
-        }
+    private void registrarFaturasPagas(Assinatura assinatura) {
+        var resposta = pagBankService.listarFaturasAdmin(assinatura.getPagbankSubscriptionId());
+        if (resposta == null || resposta.getInvoices() == null) return;
+        resposta.getInvoices().stream()
+                .filter(f -> "PAID".equalsIgnoreCase(f.getStatus()))
+                .forEach(f -> registrarFaturaPaga(assinatura, f));
+    }
 
-        var valorCentavos = invoiceNode.path("amount").path("value").asInt(0);
-        var pagamento = pagamentoRepository.findByPagbankInvoiceId(invoiceId)
+    private void registrarFaturaPaga(Assinatura assinatura, InvoicesListDto.InvoiceDetail fatura) {
+        // Upsert: atualiza se já existe (pode estar PENDING ou DECLINED do checkout)
+        var pagamento = pagamentoRepository.findByPagbankInvoiceId(fatura.getId())
             .orElseGet(() -> Pagamento.builder()
                 .assinatura(assinatura)
-                .pagbankInvoiceId(invoiceId)
-                .valor(MoneyUtil.centavosParaReais(valorCentavos))
+                .pagbankInvoiceId(fatura.getId())
                 .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
                 .build());
 
-        if ("PAID".equalsIgnoreCase(invoiceStatus)) {
-            pagamento.setStatus(PagamentoStatusEnum.PAID);
-            pagamento.setDataPagamento(OffsetDateTime.now());
-            pagamento.setMotivoRecusa(null);
-        } else {
-            pagamento.setStatus(PagamentoStatusEnum.DECLINED);
-            // Tentar extrair motivo do primeiro pagamento negado
-            var payments = invoiceNode.path("payments");
-            if (payments.isArray() && !payments.isEmpty()) {
-                var firstPayment = payments.get(0);
-                var declineCode = firstPayment.path("decline_code").asText(null);
-                var declineMessage = firstPayment.path("decline_message").asText(null);
-                if (declineCode != null || declineMessage != null) {
-                    pagamento.setMotivoRecusa(String.format("Código: %s - %s",
-                        declineCode != null ? declineCode : "N/A",
-                        declineMessage != null ? declineMessage : "Recusado pela operadora"));
-                } else {
-                    pagamento.setMotivoRecusa("Pagamento recusado - verifique dados do cartão");
-                }
-            }
-        }
-
+        pagamento.setStatus(PagamentoStatusEnum.PAID);
+        pagamento.setValor(valorDaFatura(fatura));
+        pagamento.setDataPagamento(OffsetDateTime.now());
+        pagamento.setMotivoRecusa(null);
         pagamentoRepository.save(pagamento);
 
-        // Atualiza status da assinatura conforme invoice
-        if (!"PAID".equalsIgnoreCase(invoiceStatus) && assinatura.getStatus() == AssinaturaStatusEnum.PENDING) {
-            assinatura.setStatus(AssinaturaStatusEnum.OVERDUE);
-            assinaturaRepository.save(assinatura);
+        assinatura.setDataProximaFatura(OffsetDateTime.now().plusYears(1));
+        assinaturaRepository.save(assinatura);
+
+        log.info("Invoice paga: {} - Valor: R$ {}", fatura.getId(), pagamento.getValor());
+    }
+
+    private void publicarReativacao(Licenca licenca) {
+        var reactivationEvent = LicenseReactivationEvent.builder()
+                .igrejaId(licenca.getIgrejaId())
+                .licencaId(licenca.getId().toString())
+                .limiteUsuarios(licenca.getPlano() != null ? licenca.getPlano().getLimiteUsuarios() : null)
+                .planoNome(licenca.getPlano() != null ? licenca.getPlano().getNome() : null)
+                .build();
+        rabbitTemplate.convertAndSend(exchange, sagaLicenseReactivationRoutingKey, reactivationEvent);
+        log.info("Reativação publicada após pagamento: igrejaId={}", licenca.getIgrejaId());
+    }
+
+    private void registrarRecusaInicial(Assinatura assinatura) {
+        var subscriptionId = assinatura.getPagbankSubscriptionId();
+        var faturas = pagBankService.listarFaturasAdmin(subscriptionId);
+        if (faturas != null && faturas.getInvoices() != null && !faturas.getInvoices().isEmpty()) {
+            var fatura = faturas.getInvoices().get(0);
+            var pagamento = pagamentoRepository.findByPagbankInvoiceId(fatura.getId())
+                .orElseGet(() -> Pagamento.builder()
+                    .assinatura(assinatura)
+                    .pagbankInvoiceId(fatura.getId())
+                    .valor(valorDaFatura(fatura))
+                    .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
+                    .build());
+            pagamento.setStatus(PagamentoStatusEnum.DECLINED);
+            pagamento.setMotivoRecusa(extrairMotivoRecusa(fatura));
+            pagamentoRepository.save(pagamento);
         }
 
-        log.info("Pagamento atualizado via current_invoice embutida: invoice={} invoiceStatus={} subscriptionStatus={}",
-                invoiceId, invoiceStatus, assinatura.getStatus());
+        log.info("Pagamento inicial recusado: subscription={}", subscriptionId);
+        checkoutRetryService.registrarRecusa(assinatura);
     }
 
     private void processarSubscriptionCanceled(JsonNode json) {
         var resource = json.has("resource") ? json.path("resource") : json;
         var subscriptionId = resource.path("id").asText();
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
+            if (!confirmaSituacao(subscriptionId, "CANCELED", "EXPIRED")) return;
             assinatura.setStatus(AssinaturaStatusEnum.CANCELED);
             assinatura.setDataCancelamento(OffsetDateTime.now());
             assinaturaRepository.save(assinatura);
@@ -251,6 +310,11 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             licenca.setDataCancelamento(OffsetDateTime.now());
             licencaRepository.save(licenca);
 
+            if (igrejaTemOutraLicenca(licenca)) {
+                log.info("Igreja {} tem outra licença em vigor — suspensão não publicada", licenca.getIgrejaId());
+                return;
+            }
+
             var suspensionEvent = LicenseSuspensionEvent.builder()
                     .igrejaId(licenca.getIgrejaId())
                     .assinaturaId(assinatura.getId().toString())
@@ -259,13 +323,13 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             rabbitTemplate.convertAndSend(exchange, sagaLicenseSuspensionRoutingKey, suspensionEvent);
             log.info("Suspensão publicada após cancelamento: igrejaId={}", licenca.getIgrejaId());
         });
-        log.info("Subscription cancelada via webhook: {}", subscriptionId);
     }
 
     private void processarSubscriptionSuspended(JsonNode json) {
         var resource = json.has("resource") ? json.path("resource") : json;
         var subscriptionId = resource.path("id").asText();
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
+            if (!confirmaSituacao(subscriptionId, "SUSPENDED")) return;
             assinatura.setStatus(AssinaturaStatusEnum.SUSPENDED);
             assinaturaRepository.save(assinatura);
 
@@ -273,6 +337,11 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             licenca.setStatus(LicencaStatusEnum.SUSPENSA);
             licenca.setDataSuspensao(OffsetDateTime.now());
             licencaRepository.save(licenca);
+
+            if (igrejaTemOutraLicenca(licenca)) {
+                log.info("Igreja {} tem outra licença em vigor — suspensão não publicada", licenca.getIgrejaId());
+                return;
+            }
 
             var suspensionEvent = LicenseSuspensionEvent.builder()
                     .igrejaId(licenca.getIgrejaId())
@@ -282,7 +351,6 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             rabbitTemplate.convertAndSend(exchange, sagaLicenseSuspensionRoutingKey, suspensionEvent);
             log.info("Suspensão publicada após suspensão: igrejaId={}", licenca.getIgrejaId());
         });
-        log.info("Subscription suspensa via webhook: {}", subscriptionId);
     }
 
     private void processarSubscriptionRecurrence(JsonNode json) {
@@ -290,12 +358,13 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var subscriptionId = resource.path("id").asText();
 
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
-            if (assinatura.getStatus() == AssinaturaStatusEnum.OVERDUE) {
+            var noPagBank = consultarNoPagBank(subscriptionId);
+            if (assinatura.getStatus() == AssinaturaStatusEnum.OVERDUE && "ACTIVE".equalsIgnoreCase(noPagBank.getStatus())) {
                 assinatura.setStatus(AssinaturaStatusEnum.ACTIVE);
             }
 
-            var nextInvoiceAt = resource.path("next_invoice_at").asText();
-            if (!nextInvoiceAt.isEmpty()) {
+            var nextInvoiceAt = noPagBank.getNextInvoiceAt();
+            if (nextInvoiceAt != null && !nextInvoiceAt.isEmpty()) {
                 try {
                     assinatura.setDataProximaFatura(OffsetDateTime.parse(nextInvoiceAt));
                 } catch (Exception e) {
@@ -339,13 +408,13 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var subscriptionId = resource.path("subscription_id").asText();
 
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
-            if (pagamentoRepository.findByPagbankInvoiceId(invoiceId).isEmpty()) {
-                var valorCentavos = resource.path("amount").path("value").asInt(0);
+            var fatura = consultarFatura(subscriptionId, invoiceId).orElse(null);
+            if (fatura != null && pagamentoRepository.findByPagbankInvoiceId(invoiceId).isEmpty()) {
                 var pagamento = Pagamento.builder()
                     .assinatura(assinatura)
                     .pagbankInvoiceId(invoiceId)
                     .status(PagamentoStatusEnum.PENDING)
-                    .valor(MoneyUtil.centavosParaReais(valorCentavos))
+                    .valor(valorDaFatura(fatura))
                     .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
                     .build();
                 pagamentoRepository.save(pagamento);
@@ -360,7 +429,6 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var resource = json.has("resource") ? json.path("resource") : json;
         var invoiceId = resource.path("id").asText();
         var subscriptionId = resource.path("subscription_id").asText();
-        var valorCentavos = resource.path("amount").path("value").asInt(0);
 
         var assinatura = assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).orElse(null);
         if (assinatura == null) {
@@ -368,40 +436,25 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             return;
         }
 
-        // Upsert: atualiza se já existe (pode estar PENDING ou DECLINED do checkout)
-        var pagamento = pagamentoRepository.findByPagbankInvoiceId(invoiceId)
-            .orElseGet(() -> Pagamento.builder()
-                .assinatura(assinatura)
-                .pagbankInvoiceId(invoiceId)
-                .formaPagamento(FormaPagamentoEnum.CREDIT_CARD)
-                .build());
+        var fatura = consultarFatura(subscriptionId, invoiceId)
+                .filter(f -> "PAID".equalsIgnoreCase(f.getStatus())).orElse(null);
+        if (fatura == null) {
+            log.warn("Aviso ignorado: invoice {} não consta como paga no PagBank", invoiceId);
+            return;
+        }
 
-        pagamento.setStatus(PagamentoStatusEnum.PAID);
-        pagamento.setValor(MoneyUtil.centavosParaReais(valorCentavos));
-        pagamento.setDataPagamento(OffsetDateTime.now());
-        pagamento.setMotivoRecusa(null);
-        pagamentoRepository.save(pagamento);
-
-        assinatura.setDataProximaFatura(OffsetDateTime.now().plusYears(1));
-        assinaturaRepository.save(assinatura);
-
-        log.info("Invoice paga: {} - Valor: R$ {}", invoiceId, pagamento.getValor());
+        registrarFaturaPaga(assinatura, fatura);
 
         // Reativa usuarios no ws-security se a licença estava suspensa ou cancelada
         var licenca = assinatura.getLicenca();
-        if (licenca.getStatus() == LicencaStatusEnum.SUSPENSA || licenca.getStatus() == LicencaStatusEnum.CANCELADA) {
+        // (só com a assinatura ativa: fatura antiga paga não religa quem cancelou)
+        if ((licenca.getStatus() == LicencaStatusEnum.SUSPENSA || licenca.getStatus() == LicencaStatusEnum.CANCELADA)
+                && confirmaSituacao(subscriptionId, "ACTIVE")) {
             licenca.setStatus(LicencaStatusEnum.ATIVA);
             licenca.setDataSuspensao(null);
             licencaRepository.save(licenca);
 
-            var reactivationEvent = LicenseReactivationEvent.builder()
-                    .igrejaId(licenca.getIgrejaId())
-                    .licencaId(licenca.getId().toString())
-                    .limiteUsuarios(licenca.getPlano() != null ? licenca.getPlano().getLimiteUsuarios() : null)
-                    .planoNome(licenca.getPlano() != null ? licenca.getPlano().getNome() : null)
-                    .build();
-            rabbitTemplate.convertAndSend(exchange, sagaLicenseReactivationRoutingKey, reactivationEvent);
-            log.info("Reativação publicada após pagamento: igrejaId={}", licenca.getIgrejaId());
+            publicarReativacao(licenca);
         }
     }
 
@@ -410,6 +463,7 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var subscriptionId = resource.path("id").asText();
 
         assinaturaRepository.findByPagbankSubscriptionId(subscriptionId).ifPresent(assinatura -> {
+            if (!confirmaSituacao(subscriptionId, "OVERDUE")) return;
             var statusAnterior = assinatura.getStatus();
             assinatura.setStatus(AssinaturaStatusEnum.OVERDUE);
             assinaturaRepository.save(assinatura);
@@ -445,36 +499,18 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
             // Notifica o lead apenas para falha no pagamento inicial (assinatura ainda PENDING/TRIAL)
             // Renovações anuais com falha são tratadas separadamente (TODO: fluxo de dunning)
             if (statusAnterior == AssinaturaStatusEnum.PENDING || statusAnterior == AssinaturaStatusEnum.TRIAL) {
-                notificarFalhaPagamentoInicial(assinatura);
+                checkoutRetryService.registrarRecusa(assinatura);
             }
         });
     }
 
-    private void notificarFalhaPagamentoInicial(br.eti.logos.entity.landing.Assinatura assinatura) {
-        try {
-            var lead = leadRepository.findTopByEmailOrderByCriadoEmDesc(assinatura.getEmailCliente()).orElse(null);
-            if (lead == null) {
-                log.warn("Lead não encontrado para notificação de falha: {}", assinatura.getEmailCliente());
-                return;
-            }
-
-            var token = checkoutRetryService.gerarTokenParaAssinatura(assinatura);
-            var retryUrl = landingUrl + "/#/retry/" + token;
-            var planoNome = assinatura.getLicenca().getPlano().getNome();
-            // TODO: persistir lang no Lead para enviar email no idioma do usuário
-            var lang = "pt";
-
-            emailService.enviarFalhaPagamento(
-                assinatura.getEmailCliente(),
-                lead.getNomeResponsavel(),
-                planoNome,
-                retryUrl,
-                lang
-            );
-            log.info("Email de falha de pagamento enviado: subscription={} email={}", assinatura.getId(), assinatura.getEmailCliente());
-        } catch (Exception e) {
-            log.error("Falha ao enviar email de retry para subscription={}: {}", assinatura.getId(), e.getMessage());
-        }
+    /** A documentação não diz como a fatura estornada aparece: só descarta se seguir paga e com a assinatura ativa. */
+    private boolean estornoDesmentidoPeloPagBank(Pagamento pagamento) {
+        if (pagamento.getAssinatura() == null) return false;
+        var subscriptionId = pagamento.getAssinatura().getPagbankSubscriptionId();
+        return consultarFatura(subscriptionId, pagamento.getPagbankInvoiceId())
+                .filter(f -> "PAID".equalsIgnoreCase(f.getStatus())).isPresent()
+                && "ACTIVE".equalsIgnoreCase(consultarNoPagBank(subscriptionId).getStatus());
     }
 
     private void processarInvoiceRefunded(JsonNode json) {
@@ -482,6 +518,10 @@ public class WebhookProcessorServiceImpl implements WebhookProcessorService {
         var invoiceId = resource.path("id").asText();
 
         pagamentoRepository.findByPagbankInvoiceId(invoiceId).ifPresent(pagamento -> {
+            if (estornoDesmentidoPeloPagBank(pagamento)) {
+                log.error("Aviso de estorno não confirmado, conferir no PagBank: invoice={}", invoiceId);
+                return;
+            }
             pagamento.setStatus(PagamentoStatusEnum.REFUNDED);
             pagamento.setDataEstorno(OffsetDateTime.now());
             pagamento.setValorEstornado(pagamento.getValor());

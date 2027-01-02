@@ -76,6 +76,7 @@ public class RabbitMQConsumer {
                 : 0;
 
         if (retries < MAX_RETRIES) {
+            esperar(1000L << retries); // 1, 2, 4, 8 e 16 s: atravessa uma oscilação do PagBank
             message.getMessageProperties().setHeader("x-retries", retries + 1);
             // message já é um Message pronto — convertAndSend() o serializaria novamente via
             // Jackson2JsonMessageConverter, corrompendo o corpo. send() encaminha os bytes crus.
@@ -85,6 +86,14 @@ public class RabbitMQConsumer {
         } else {
             channel.basicReject(message.getMessageProperties().getDeliveryTag(), false);
             log.error("Mensagem enviada para DLQ após {} tentativas (routing key: {})", MAX_RETRIES, routingKey);
+        }
+    }
+
+    private static void esperar(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 }

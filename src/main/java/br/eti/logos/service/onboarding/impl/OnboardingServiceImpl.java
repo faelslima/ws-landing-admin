@@ -5,6 +5,7 @@ import br.eti.logos.core.validation.CnpjValidator;
 import br.eti.logos.dto.pagbank.*;
 import br.eti.logos.dto.request.CheckoutRequestDto;
 import br.eti.logos.dto.request.LeadRequestDto;
+import br.eti.logos.dto.response.CheckoutResultadoDto;
 import br.eti.logos.dto.saga.OnboardingProvisioningEvent;
 import br.eti.logos.entity.igreja.Igreja;
 import br.eti.logos.entity.landing.*;
@@ -12,6 +13,7 @@ import br.eti.logos.enums.*;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.cupom.CupomService;
 import br.eti.logos.service.pagbank.PagBankService;
+import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.onboarding.OnboardingService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -39,6 +41,7 @@ public class OnboardingServiceImpl implements OnboardingService {
     private final IgrejaRepository igrejaRepository;
     private final PagBankService pagBankService;
     private final CupomService cupomService;
+    private final CheckoutRetryService checkoutRetryService;
     private final RabbitTemplate rabbitTemplate;
 
     @Value("${rabbitmq.landing.exchange}")
@@ -76,7 +79,7 @@ public class OnboardingServiceImpl implements OnboardingService {
         @CacheEvict(value = "licencas", allEntries = true),
         @CacheEvict(value = "dashboard", allEntries = true)
     })
-    public String iniciarCheckout(CheckoutRequestDto request) {
+    public CheckoutResultadoDto iniciarCheckout(CheckoutRequestDto request) {
         log.info("Iniciando checkout para: {}", request.getEmail());
 
         var plano = planoRepository.findById(request.getPlanoId())
@@ -170,14 +173,19 @@ public class OnboardingServiceImpl implements OnboardingService {
                 .build();
         assinaturaRepository.saveAndFlush(assinatura);
 
-        boolean pagamentoAprovado = registrarPagamentoInicial(assinatura, pagbankResponse.getId(), plano.getValorAnual());
+        var situacao = registrarPagamentoInicial(assinatura, pagbankResponse.getId(), plano.getValorAnual());
 
-        if (pagamentoAprovado) {
+        if (situacao == PagamentoStatusEnum.PAID) {
             ativarAssinaturaEDispararOnboarding(assinatura, licenca, lead);
         }
 
         log.info("Checkout criado. subscription={} igrejaId={}", pagbankResponse.getId(), igrejaId);
-        return pagbankResponse.getId();
+        return switch (situacao) {
+            case PAID -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.APROVADO, null);
+            case DECLINED -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.RECUSADO,
+                    checkoutRetryService.registrarRecusa(assinatura));
+            default -> new CheckoutResultadoDto(CheckoutResultadoDto.Status.PROCESSANDO, null);
+        };
     }
 
     private void ativarAssinaturaEDispararOnboarding(Assinatura assinatura, Licenca licenca, Lead lead) {
@@ -197,20 +205,20 @@ public class OnboardingServiceImpl implements OnboardingService {
         }
     }
 
-    private boolean registrarPagamentoInicial(Assinatura assinatura, String subscriptionId, java.math.BigDecimal valorPlano) {
+    private PagamentoStatusEnum registrarPagamentoInicial(Assinatura assinatura, String subscriptionId, java.math.BigDecimal valorPlano) {
         try {
             var invoicesDto = pagBankService.listarFaturasAdmin(subscriptionId);
             var invoices = invoicesDto != null ? invoicesDto.getInvoices() : null;
             if (invoices == null || invoices.isEmpty()) {
                 log.warn("Nenhuma invoice encontrada logo após criação da subscription: {}", subscriptionId);
-                return false;
+                return PagamentoStatusEnum.PENDING;
             }
 
             var invoice = invoices.get(0);
 
             var existente = pagamentoRepository.findByPagbankInvoiceId(invoice.getId());
             if (existente.isPresent()) {
-                return "PAID".equalsIgnoreCase(invoice.getStatus());
+                return mapearStatusInvoice(invoice.getStatus());
             }
 
             var statusPagamento = mapearStatusInvoice(invoice.getStatus());
@@ -233,10 +241,10 @@ public class OnboardingServiceImpl implements OnboardingService {
             log.info("Pagamento inicial registrado: invoice={} status={} subscription={}",
                     invoice.getId(), statusPagamento, subscriptionId);
 
-            return statusPagamento == PagamentoStatusEnum.PAID;
+            return statusPagamento;
         } catch (Exception e) {
             log.error("Falha ao registrar pagamento inicial da subscription {}: {}", subscriptionId, e.getMessage());
-            return false;
+            return PagamentoStatusEnum.PENDING;
         }
     }
 

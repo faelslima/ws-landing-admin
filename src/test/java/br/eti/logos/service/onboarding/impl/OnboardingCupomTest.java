@@ -4,12 +4,14 @@ import br.eti.logos.core.exception.CupomInvalidoException;
 import br.eti.logos.dto.pagbank.InvoicesListDto;
 import br.eti.logos.dto.pagbank.PagBankSubscriptionDto;
 import br.eti.logos.dto.request.CheckoutRequestDto;
+import br.eti.logos.dto.response.CheckoutResultadoDto;
 import br.eti.logos.entity.landing.Pagamento;
 import br.eti.logos.entity.landing.Plano;
 import br.eti.logos.enums.CupomErroEnum;
 import br.eti.logos.enums.PagamentoStatusEnum;
 import br.eti.logos.repository.*;
 import br.eti.logos.service.cupom.CupomService;
+import br.eti.logos.service.onboarding.CheckoutRetryService;
 import br.eti.logos.service.pagbank.PagBankService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,10 +35,12 @@ class OnboardingCupomTest {
     private final PlanoRepository planos = mock(PlanoRepository.class);
     private final PagamentoRepository pagamentos = mock(PagamentoRepository.class);
     private final PagBankService pagBank = mock(PagBankService.class);
+    private final CheckoutRetryService retry = mock(CheckoutRetryService.class);
     private final CupomService cupons = mock(CupomService.class);
     private final OnboardingServiceImpl service = new OnboardingServiceImpl(leads, planos,
             mock(LicencaRepository.class), mock(AssinaturaRepository.class), pagamentos,
-            mock(IgrejaRepository.class), pagBank, cupons, mock(RabbitTemplate.class));
+            mock(IgrejaRepository.class), pagBank, cupons,
+            retry, mock(RabbitTemplate.class));
     private final UUID planoId = UUID.randomUUID();
 
     @BeforeEach
@@ -79,6 +83,25 @@ class OnboardingCupomTest {
         verify(pagamentos).save(captor.capture());
         assertThat(captor.getValue().getValor()).isEqualByComparingTo("0");
         assertThat(captor.getValue().getStatus()).isEqualTo(PagamentoStatusEnum.PAID);
+    }
+
+    @Test
+    void cartaoRecusadoDevolveOLinkDaNovaTentativa() {
+        when(pagBank.listarFaturasAdmin("SUBS_1")).thenReturn(fatura("OVERDUE"));
+        when(retry.registrarRecusa(any())).thenReturn("TOKEN");
+        assertThat(service.iniciarCheckout(pedido(null)))
+                .isEqualTo(new CheckoutResultadoDto(CheckoutResultadoDto.Status.RECUSADO, "TOKEN"));
+    }
+
+    @Test
+    void semFaturaAindaOPedidoFicaProcessando() {
+        assertThat(service.iniciarCheckout(pedido(null)).status()).isEqualTo(CheckoutResultadoDto.Status.PROCESSANDO);
+        verifyNoInteractions(retry);
+    }
+
+    private static InvoicesListDto fatura(String status) {
+        return InvoicesListDto.builder().invoices(List.of(InvoicesListDto.InvoiceDetail.builder().id("INVO_1")
+                .status(status).amount(new InvoicesListDto.Amount(199700, "BRL")).build())).build();
     }
 
     private PagBankSubscriptionDto assinaturaEnviada() {

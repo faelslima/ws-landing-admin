@@ -1,5 +1,6 @@
 package br.eti.logos.service.email.impl;
 
+import br.eti.logos.entity.landing.Lead;
 import br.eti.logos.service.email.EmailService;
 import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
@@ -10,6 +11,7 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.mail.javamail.MimeMessageHelper;
 import org.springframework.stereotype.Service;
+import org.springframework.web.util.HtmlUtils;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -144,6 +146,30 @@ public class EmailServiceImpl implements EmailService {
         } catch (IOException e) {
             log.error("Erro ao carregar template de reativação ({}): {}", lang, e.getMessage());
         }
+    }
+
+    @Override
+    public void enviarNovoLead(String to, Lead lead) {
+        try {
+            var resource = new ClassPathResource("templates/new-lead.html");
+            var html = new String(resource.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+
+            html = html.replace("{{nomeIgreja}}", escapar(lead.getNomeIgreja()))
+                    .replace("{{nomeResponsavel}}", escapar(lead.getNomeResponsavel()))
+                    .replace("{{telefone}}", escapar(lead.getTelefone()))
+                    .replace("{{email}}", escapar(lead.getEmail()))
+                    .replace("{{observacao}}", escapar(lead.getObservacao()));
+
+            // Quebra de linha no assunto permitiria injetar cabeçalhos no e-mail
+            send(to, "i12 — Novo contato: " + lead.getNomeIgreja().replaceAll("\\R", " "), html);
+        } catch (IOException e) {
+            log.error("Erro ao carregar template de novo lead: {}", e.getMessage());
+        }
+    }
+
+    /** Dados digitados em formulário público: nunca entram no HTML sem escape. */
+    private String escapar(String valor) {
+        return valor == null || valor.isBlank() ? "-" : HtmlUtils.htmlEscape(valor);
     }
 
     private String resolveTemplatePath(String baseName, String lang) {
